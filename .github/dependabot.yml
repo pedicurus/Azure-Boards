@@ -10,6 +10,9 @@ updates:
       # Google AI Studio runs unit tests offline with only the Android runtime that Robolectric
       # 4.16.x uses; newer Robolectric versions need a runtime jar it does not have.
       - dependency-name: "org.robolectric:robolectric"
+      # Android Gradle Plugin 9.2+ enforces compileSdk minor levels (Compose needs 37.1), but
+      # Google AI Studio only has the android-37.0 platform offline. Revisit when it gets 37.1+.
+      - dependency-name: "com.android.application"
     groups:
       compose:
         patterns: ["androidx.compose*"]
