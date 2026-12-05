@@ -41,7 +41,7 @@ jobs:
 
       # Robolectric's Android runtime jar is large and downloaded outside Gradle's cache.
       - name: Cache Robolectric runtime
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
