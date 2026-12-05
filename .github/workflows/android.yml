@@ -2,8 +2,12 @@ name: Android CI
 
 on:
   pull_request:
+    # Changes that can't affect the app (docs, notes) don't need a build.
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   push:
     branches: [main]
+    # Changes that can't affect the app (docs, notes) don't need a build.
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   # Lets a run be started by hand (or by an automation whose pushes do not trigger CI).
   workflow_dispatch:
 
