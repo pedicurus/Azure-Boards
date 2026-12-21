@@ -97,23 +97,13 @@ fun getRegisteredTypeIcons(): Map<String, String> = dynamicTypeIcons.toMap()
 fun getRegisteredStateColorsHex(): Map<String, String> = dynamicStateColorHex.toMap()
 
 /**
- * Resolves the official Azure Boards Work Item Type color.
- * Supports live colors fetched from Azure DevOps REST API, standard English names, and Persian equivalents.
+ * Resolves the work item type color from live colors fetched from Azure DevOps,
+ * falling back to neutral Azure DevOps brand blue until metadata is loaded.
  */
 fun getAzureTypeColor(type: String?): Color {
     if (type.isNullOrBlank()) return AzureDevOpsBlue
     val clean = type.lowercase().trim()
-    dynamicTypeColors[clean]?.let { return it }
-    return when {
-        clean.contains("bug") || clean.contains("باگ") || clean.contains("خطا") -> AzureTypeBug
-        clean.contains("user story") || clean.contains("story") || clean.contains("داستان") -> AzureTypeUserStory
-        clean.contains("feature") || clean.contains("ویژگی") || clean.contains("قابلیت") -> AzureTypeFeature
-        clean.contains("epic") || clean.contains("هدف") || clean.contains("حماسه") -> AzureTypeEpic
-        clean.contains("task") || clean.contains("کار") || clean.contains("وظیفه") -> AzureTypeTask
-        clean.contains("issue") || clean.contains("مسئله") -> AzureTypeIssue
-        clean.contains("test") -> AzureTypeTestCase
-        else -> AzureDevOpsBlue
-    }
+    return dynamicTypeColors[clean] ?: AzureDevOpsBlue
 }
 
 /**
@@ -167,18 +157,7 @@ fun getAzureTypeVectorIcon(type: String?): ImageVector {
         }
     }
 
-    return when {
-        cleanType.contains("bug") || cleanType.contains("باگ") || cleanType.contains("خطا") -> Icons.Default.BugReport
-        cleanType.contains("user story") || cleanType.contains("story") || cleanType.contains("داستان") -> Icons.AutoMirrored.Filled.MenuBook
-        cleanType.contains("product backlog") || cleanType.contains("backlog item") || cleanType.contains("requirement") || cleanType.contains("نیازمندی") -> Icons.AutoMirrored.Filled.ListAlt
-        cleanType.contains("feature") || cleanType.contains("ویژگی") || cleanType.contains("قابلیت") -> Icons.Default.EmojiEvents
-        cleanType.contains("epic") || cleanType.contains("هدف") || cleanType.contains("حماسه") || cleanType.contains("initiative") -> Icons.Default.WorkspacePremium
-        cleanType.contains("task") || cleanType.contains("کار") || cleanType.contains("وظیفه") || cleanType.contains("اقدام") -> Icons.Default.AssignmentTurnedIn
-        cleanType.contains("impediment") || cleanType.contains("مانع") || cleanType.contains("risk") || cleanType.contains("ریسک") -> Icons.Default.ReportProblem
-        cleanType.contains("issue") || cleanType.contains("مسئله") -> Icons.Default.Flag
-        cleanType.contains("test") || cleanType.contains("تست") -> Icons.Default.Science
-        else -> Icons.Default.Bookmark
-    }
+    return Icons.Default.Bookmark
 }
 
 /**
@@ -231,32 +210,23 @@ fun getAzureTypeTextColor(type: String?): Color {
 }
 
 /**
- * Resolves the official Azure Boards State category color.
- * Prioritizes live state colors fetched from Azure DevOps process definitions.
+ * Resolves the state color from live Azure DevOps process definitions first, then from the
+ * server-registered Azure DevOps state category, falling back to neutral proposed slate.
  */
 fun getAzureStateColor(state: String?): Color {
     if (state.isNullOrBlank()) return AzureDevOpsBlue
     val clean = state.lowercase().trim()
     if (clean == "all") return AzureDevOpsBlue
     dynamicStateColors[clean]?.let { return it }
-    return when {
-        // Active / In Progress (Azure DevOps Blue)
-        clean.contains("progress") || clean.contains("active") || clean.contains("doing") ||
-        clean.contains("committed") || clean.contains("انجام") || clean.contains("فعال") ||
-        clean.contains("در راه") -> AzureStateActive
-
-        // Completed / Done / Closed (Azure DevOps Green)
-        clean.contains("done") || clean.contains("close") || clean.contains("resolved") ||
-        clean.contains("completed") || clean.contains("تکمیل") || clean.contains("بسته") || clean.contains("پایان") -> AzureStateClosed
-
-        // Proposed / New / To Do (Azure DevOps Slate/Gray)
-        clean.contains("new") || clean.contains("to do") || clean.contains("todo") ||
-        clean.contains("proposed") || clean.contains("امروز") || clean.contains("جدید") ||
-        clean.contains("اهداف") || clean.contains("کارها") -> AzureStateProposed
-
-        // Removed / Canceled / منتفی
-        clean.contains("remove") || clean.contains("منتفی") || clean.contains("لغو") -> AzureStateRemoved
-        else -> AzureStateActive
+    return when (
+        com.example.data.repository.AzureProcessMetadataRepository.resolveRegisteredStateCategory(clean)
+    ) {
+        com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_IN_PROGRESS -> AzureStateActive
+        com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_RESOLVED -> AzureStateResolved
+        com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_COMPLETED -> AzureStateClosed
+        com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_REMOVED -> AzureStateRemoved
+        com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_PROPOSED -> AzureStateProposed
+        else -> AzureStateProposed
     }
 }
 

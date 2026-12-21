@@ -3,9 +3,11 @@ package com.example.data.repository
 import android.content.Context
 import com.example.data.local.EncryptedTokenStore
 import com.example.data.local.WorkItemLocalStore
+import com.example.data.model.CachedFilterPreferences
 import com.example.data.model.CachedNotificationsState
 import com.example.data.model.CachedOrganizationMetadata
 import com.example.data.model.CachedOrganizationSnapshot
+import com.example.data.model.CachedProjectField
 import com.example.data.model.OrganizationAccount
 import com.example.data.model.WorkItem
 import com.example.data.model.WorkItemComment
@@ -225,6 +227,16 @@ class AzureDevOpsRepository(
         batchSize = batchSize
     )
 
+    suspend fun fetchWorkItemsByIds(
+        organization: String,
+        pat: String,
+        workItemIds: List<Int>
+    ): Result<List<WorkItem>> = workItemRepository.fetchWorkItemsByIds(
+        organization = organization,
+        pat = pat,
+        workItemIds = workItemIds
+    )
+
     suspend fun searchWorkItemsOnServer(
         organization: String,
         pat: String,
@@ -248,13 +260,15 @@ class AzureDevOpsRepository(
         pat: String,
         previousItem: WorkItem?,
         updatedItem: WorkItem,
-        resolvedAssigneeIdentity: String? = null
+        resolvedAssigneeIdentity: String? = null,
+        fieldDefinitions: Map<String, com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition> = emptyMap()
     ): Result<WorkItem> = crudRepository.updateWorkItemOnServer(
         organization = organization,
         pat = pat,
         previousItem = previousItem,
         updatedItem = updatedItem,
-        resolvedAssigneeIdentity = resolvedAssigneeIdentity
+        resolvedAssigneeIdentity = resolvedAssigneeIdentity,
+        fieldDefinitions = fieldDefinitions
     )
 
     suspend fun createWorkItemOnServer(
@@ -269,7 +283,9 @@ class AzureDevOpsRepository(
         description: String? = null,
         tags: List<String> = emptyList(),
         areaPath: String? = null,
-        iterationPath: String? = null
+        iterationPath: String? = null,
+        extraFields: Map<String, String> = emptyMap(),
+        fieldDefinitions: Map<String, com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition> = emptyMap()
     ): Result<WorkItem> = crudRepository.createWorkItemOnServer(
         organization = organization,
         pat = pat,
@@ -282,7 +298,9 @@ class AzureDevOpsRepository(
         description = description,
         tags = tags,
         areaPath = areaPath,
-        iterationPath = iterationPath
+        iterationPath = iterationPath,
+        extraFields = extraFields,
+        fieldDefinitions = fieldDefinitions
     )
 
     suspend fun createChildWorkItemOnServer(
@@ -392,6 +410,7 @@ class AzureDevOpsRepository(
         backlogLevelsByProject: Map<String, List<List<String>>> = emptyMap(),
         areasByProject: Map<String, List<String>> = emptyMap(),
         iterationsByProject: Map<String, List<String>> = emptyMap(),
+        fieldsByProject: Map<String, List<CachedProjectField>> = emptyMap(),
         fetchedAtByProject: Map<String, Long> = emptyMap()
     ) = processMetadataRepository.saveCachedOrganizationMetadata(
         organization = organization,
@@ -400,8 +419,60 @@ class AzureDevOpsRepository(
         backlogLevelsByProject = backlogLevelsByProject,
         areasByProject = areasByProject,
         iterationsByProject = iterationsByProject,
+        fieldsByProject = fieldsByProject,
         fetchedAtByProject = fetchedAtByProject
     )
+
+    suspend fun fetchProjectFields(
+        organization: String,
+        project: String,
+        pat: String
+    ): List<CachedProjectField> =
+        processMetadataRepository.fetchProjectFields(organization, project, pat)
+
+    fun loadFilterPreferencesSync(organization: String): CachedFilterPreferences? {
+        val normOrg = extractOrganization(organization)
+        if (normOrg.isBlank()) return null
+        return localStore.loadFilterPreferencesSync(normOrg)
+    }
+
+    suspend fun loadFilterPreferences(organization: String): CachedFilterPreferences? {
+        val normOrg = extractOrganization(organization)
+        if (normOrg.isBlank()) return null
+        return localStore.loadFilterPreferences(normOrg)
+    }
+
+    suspend fun saveFilterPreferences(
+        organization: String,
+        activeFiltersByProject: Map<String, List<String>>
+    ) {
+        val normOrg = extractOrganization(organization)
+        if (normOrg.isBlank()) return
+        val existing = localStore.loadFilterPreferences(normOrg)
+        localStore.saveFilterPreferences(
+            CachedFilterPreferences(
+                organization = normOrg,
+                activeFiltersByProject = activeFiltersByProject,
+                activeFormFieldsByProject = existing?.activeFormFieldsByProject ?: emptyMap()
+            )
+        )
+    }
+
+    suspend fun saveFormFieldPreferences(
+        organization: String,
+        activeFormFieldsByProject: Map<String, List<String>>
+    ) {
+        val normOrg = extractOrganization(organization)
+        if (normOrg.isBlank()) return
+        val existing = localStore.loadFilterPreferences(normOrg)
+        localStore.saveFilterPreferences(
+            CachedFilterPreferences(
+                organization = normOrg,
+                activeFiltersByProject = existing?.activeFiltersByProject ?: emptyMap(),
+                activeFormFieldsByProject = activeFormFieldsByProject
+            )
+        )
+    }
 
     suspend fun fetchProjects(organization: String, pat: String): List<String> =
         processMetadataRepository.fetchProjects(organization, pat)
@@ -489,12 +560,6 @@ class AzureDevOpsRepository(
     ): Map<String, List<String>> =
         processMetadataRepository.fetchProjectProcessHierarchy(organization, project, pat)
 
-    fun getKnownProjectProcessHierarchy(project: String): Map<String, List<String>> =
-        processMetadataRepository.getKnownProjectProcessHierarchy(project)
-
-    fun getStandardProcessStates(type: String): List<String> =
-        processMetadataRepository.getStandardProcessStates(type)
-
     // -------------------------------------------------------------------------
     // Work Item Discussions & Comments Delegation
     // -------------------------------------------------------------------------
@@ -561,12 +626,6 @@ class AzureDevOpsRepository(
 
     fun getStartOfCurrentMonthEpochMs(nowEpochMs: Long = System.currentTimeMillis()): Long =
         notificationsRepository.getStartOfCurrentMonthEpochMs(nowEpochMs)
-
-    suspend fun removeAssignedNotificationForWorkItem(
-        organization: String,
-        workItemId: Int
-    ): CachedNotificationsState =
-        notificationsRepository.removeAssignedNotificationForWorkItem(organization, workItemId)
 
     fun matchesUserIdentity(
         candidateName: String?,

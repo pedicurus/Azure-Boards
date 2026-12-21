@@ -90,7 +90,6 @@ fun AzureBoardsSettingsDialog(
     defaultProjectsByOrg: Map<String, String> = emptyMap(),
     defaultProject: String?,
     selectedProject: String?,
-    totalCount: Int,
     onDismiss: () -> Unit,
     onSwitchOrganization: (String) -> Unit,
     onDefaultOrganizationSelect: (String) -> Unit,
@@ -183,16 +182,6 @@ fun AzureBoardsSettingsDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
-                Text(
-                    text = "Active Organization: $activeOrganization ($totalCount items)",
-                    color = DialogTextMuted,
-                    fontSize = 12.sp
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-                HorizontalDivider(color = DialogCardBorderColor, thickness = 1.dp)
-                Spacer(modifier = Modifier.height(14.dp))
-
                 // 1. Organizations & Personal Access Tokens Management
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -254,10 +243,10 @@ fun AzureBoardsSettingsDialog(
                                 }
                             },
                             shape = RoundedCornerShape(12.dp),
-                            color = if (isActive) Color(0xFFEFF6FF) else Color(0xFFF8FAFC),
+                            color = Color(0xFFF8FAFC),
                             border = BorderStroke(
                                 width = 1.dp,
-                                color = if (isActive) DialogAccentPurple else DialogCardBorderColor
+                                color = DialogCardBorderColor
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -304,20 +293,6 @@ fun AzureBoardsSettingsDialog(
                                             }
                                         }
                                     }
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    val orgProjs = getProjectsForOrg(acc.organization)
-                                    val orgDefProj = getDefaultProjectForOrg(acc.organization, orgProjs)
-                                    Text(
-                                        text = buildString {
-                                            append(if (acc.isRemembered) "Saved on device" else "Session only")
-                                            if (!orgDefProj.isNullOrBlank()) {
-                                                append(" • Default: $orgDefProj")
-                                            }
-                                            if (isActive) append(" • Active")
-                                        },
-                                        color = DialogTextMuted,
-                                        fontSize = 11.sp
-                                    )
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -754,7 +729,7 @@ fun AzureBoardsSettingsDialog(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Text(
-                    text = if (displayedOrgs.size > 1) "Default Project per Organization" else "Default Project",
+                    text = "Default Project",
                     fontWeight = FontWeight.SemiBold,
                     color = DialogTextDark,
                     fontSize = 14.sp

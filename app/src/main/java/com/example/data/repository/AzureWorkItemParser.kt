@@ -4,6 +4,7 @@ import androidx.core.text.HtmlCompat
 import com.example.data.api.AzureDevOpsService
 import com.example.data.model.RawWorkItem
 import com.example.data.model.WorkItem
+import com.example.domain.WorkItemFilterPolicy
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -109,8 +110,8 @@ object AzureWorkItemParser {
             val f = raw.fields
             val id = raw.id
             val title = (f["System.Title"] as? String)?.trim() ?: "Work Item #$id"
-            val type = (f["System.WorkItemType"] as? String)?.trim() ?: "Task"
-            val state = (f["System.State"] as? String)?.trim() ?: "New"
+            val type = (f["System.WorkItemType"] as? String)?.trim().orEmpty()
+            val state = (f["System.State"] as? String)?.trim().orEmpty()
             val teamProject = (f["System.TeamProject"] as? String)
                 ?: (f["System.AreaPath"] as? String)?.substringBefore("\\")
                 ?: "General"
@@ -179,6 +180,10 @@ object AzureWorkItemParser {
                 ?: emptyList()
             val commentCount = (f["System.CommentCount"] as? Number)?.toInt()
                 ?: (f["System.CommentCount"] as? String)?.trim()?.toIntOrNull()
+            val rev = raw.rev
+                ?: (f["System.Rev"] as? Number)?.toInt()
+                ?: (f["System.Rev"] as? String)?.trim()?.toIntOrNull()
+            val customFields = WorkItemFilterPolicy.extractExtraFilterableFields(f)
 
             WorkItem(
                 id = id,
@@ -200,7 +205,9 @@ object AzureWorkItemParser {
                 parentId = parentId,
                 childIds = childIdsFromRel,
                 tags = tagList,
-                commentCount = commentCount
+                commentCount = commentCount,
+                rev = rev,
+                customFields = customFields
             )
         }
 

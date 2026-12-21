@@ -46,48 +46,6 @@ class NotificationsFilteringTest {
     }
 
     @Test
-    fun testUnassignedWorkItemIsRemovedImmediately() = runBlocking {
-        val org = "contoso"
-        val nowMs = System.currentTimeMillis()
-        val initialState = CachedNotificationsState(
-            organization = org,
-            detectedDisplayName = "Ali Keshavarzi",
-            detectedEmail = "keshavarzi72@gmail.com",
-            notifications = listOf(
-                AppNotificationItem(
-                    id = "assigned_contoso_101",
-                    organization = org,
-                    workItemId = 101,
-                    workItemTitle = "Old item from 3 years ago",
-                    workItemType = "Bug",
-                    workItemState = "Active",
-                    category = NotificationCategory.ASSIGNED,
-                    epochMs = nowMs - 1000_000_000L,
-                    isRead = false
-                ),
-                AppNotificationItem(
-                    id = "assigned_contoso_102",
-                    organization = org,
-                    workItemId = 102,
-                    workItemTitle = "Current active item",
-                    workItemType = "Task",
-                    workItemState = "Active",
-                    category = NotificationCategory.ASSIGNED,
-                    epochMs = nowMs,
-                    isRead = false
-                )
-            ),
-            knownAssignedItemStates = mapOf("101" to "ali keshavarzi", "102" to "ali keshavarzi")
-        )
-        localStore.saveNotificationsState(initialState)
-
-        val updated = repository.removeAssignedNotificationForWorkItem(org, 101)
-        assertEquals(1, updated.notifications.size)
-        assertEquals(102, updated.notifications.first().workItemId)
-        assertFalse(updated.knownAssignedItemStates.containsKey("101"))
-    }
-
-    @Test
     fun testOldMentionsDoNotTriggerPushNotifications() = runBlocking {
         val org = "contoso"
         val initialState = CachedNotificationsState(

@@ -5,10 +5,12 @@ import com.example.data.api.AzureDevOpsClient
 import com.example.data.api.AzureDevOpsService
 import com.example.data.local.WorkItemLocalStore
 import com.example.data.model.CachedOrganizationMetadata
+import com.example.data.model.CachedProjectField
 import com.example.data.model.ProcessBehaviorDefinition
 import com.example.data.model.ProcessWorkItemType
 import com.example.data.model.ProcessesResponse
 import com.example.data.model.WorkItem
+import com.example.domain.WorkItemFilterPolicy
 import com.example.ui.theme.registerAzureStateColor
 import com.example.ui.theme.registerAzureTypeColor
 import com.example.ui.theme.registerAzureTypeIcon
@@ -62,26 +64,9 @@ class AzureProcessMetadataRepository(
         const val CATEGORY_REMOVED = "Removed"
 
         private val stateCategoryCache = ConcurrentHashMap<String, String>()
+        private val stateDisplayNameByLower = ConcurrentHashMap<String, String>()
 
         private const val PROCESSES_MEMO_TTL_MS = 10L * 60L * 1000L
-
-        private val IN_PROGRESS_STATE_NAMES = setOf(
-            "in progress", "inprogress", "active", "doing", "committed",
-            "در راه", "امروز", "در حال انجام", "فعال"
-        )
-        private val PROPOSED_STATE_NAMES = setOf(
-            "new", "to do", "todo", "proposed", "approved", "design", "open", "requested",
-            "اهداف", "کارها", "پیشنهادی", "جدید"
-        )
-        private val RESOLVED_STATE_NAMES = setOf(
-            "resolved", "ready", "حل شده", "آماده"
-        )
-        private val COMPLETED_STATE_NAMES = setOf(
-            "done", "closed", "completed", "تکمیل", "انجام شده", "بسته"
-        )
-        private val REMOVED_STATE_NAMES = setOf(
-            "removed", "cut", "منتفی", "حذف شده", "لغو"
-        )
 
         private fun normalizeCategoryName(rawCategory: String?): String? {
             return when (rawCategory?.trim()?.lowercase()) {
@@ -100,38 +85,61 @@ class AzureProcessMetadataRepository(
             project: String? = null,
             workItemType: String? = null
         ) {
-            val cleanState = stateName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+            val trimmedState = stateName?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val cleanState = trimmedState.lowercase()
             val normalizedCat = normalizeCategoryName(rawCategory) ?: return
+            stateDisplayNameByLower[cleanState] = trimmedState
             stateCategoryCache[cleanState] = normalizedCat
             if (!project.isNullOrBlank() && !workItemType.isNullOrBlank()) {
                 val scopedKey = "${project.trim().lowercase()}|${workItemType.trim().lowercase()}|$cleanState"
                 stateCategoryCache[scopedKey] = normalizedCat
             }
         }
+
+        /**
+         * Returns server-known state names registered for [category] (e.g. InProgress or Proposed),
+         * excluding project/type scoped composite keys. Empty until process metadata is loaded.
+         */
+        fun getKnownStateNamesForCategory(category: String): List<String> {
+            return stateCategoryCache.entries
+                .asSequence()
+                .filter { (key, cat) -> !key.contains('|') && cat == category }
+                .map { (key, _) -> stateDisplayNameByLower[key] ?: key }
+                .distinctBy { it.lowercase() }
+                .sortedBy { it.lowercase() }
+                .toList()
+        }
+
+        /**
+         * Resolves the server-registered Azure DevOps state category for [state], optionally scoped
+         * to [project] and [workItemType]. Returns null when process metadata has not registered it.
+         */
+        fun resolveRegisteredStateCategory(
+            state: String?,
+            project: String? = null,
+            workItemType: String? = null
+        ): String? {
+            val cleanState = state?.trim()?.lowercase().orEmpty()
+            if (cleanState.isEmpty()) return null
+            if (!project.isNullOrBlank() && !workItemType.isNullOrBlank()) {
+                val scopedKey = "${project.trim().lowercase()}|${workItemType.trim().lowercase()}|$cleanState"
+                stateCategoryCache[scopedKey]?.let { return it }
+            }
+            return stateCategoryCache[cleanState]
+        }
+
+        internal fun clearStateCategoryCacheForTesting() {
+            stateCategoryCache.clear()
+            stateDisplayNameByLower.clear()
+        }
     }
 
     fun resolveStateCategoryForWorkItem(item: WorkItem): String {
-        val cleanState = item.normStateLower
-        if (cleanState.isEmpty()) return CATEGORY_PROPOSED
-
-        val projLower = item.normTeamProjectLower
-        val typeLower = item.normTypeLower
-        if (projLower.isNotEmpty() && typeLower.isNotEmpty()) {
-            val scopedKey = "$projLower|$typeLower|$cleanState"
-            stateCategoryCache[scopedKey]?.let { return it }
-        }
-        stateCategoryCache[cleanState]?.let { return it }
-
-        val resolved = when (cleanState) {
-            in IN_PROGRESS_STATE_NAMES -> CATEGORY_IN_PROGRESS
-            in PROPOSED_STATE_NAMES -> CATEGORY_PROPOSED
-            in RESOLVED_STATE_NAMES -> CATEGORY_RESOLVED
-            in COMPLETED_STATE_NAMES -> CATEGORY_COMPLETED
-            in REMOVED_STATE_NAMES -> CATEGORY_REMOVED
-            else -> CATEGORY_PROPOSED
-        }
-        stateCategoryCache[cleanState] = resolved
-        return resolved
+        return resolveRegisteredStateCategory(
+            state = item.normStateLower,
+            project = item.normTeamProjectLower,
+            workItemType = item.normTypeLower
+        ) ?: CATEGORY_PROPOSED
     }
 
     fun resolveStateCategory(
@@ -139,25 +147,11 @@ class AzureProcessMetadataRepository(
         project: String? = null,
         workItemType: String? = null
     ): String {
-        val cleanState = state?.trim()?.lowercase().orEmpty()
-        if (cleanState.isEmpty()) return CATEGORY_PROPOSED
-
-        if (!project.isNullOrBlank() && !workItemType.isNullOrBlank()) {
-            val scopedKey = "${project.trim().lowercase()}|${workItemType.trim().lowercase()}|$cleanState"
-            stateCategoryCache[scopedKey]?.let { return it }
-        }
-        stateCategoryCache[cleanState]?.let { return it }
-
-        val resolved = when (cleanState) {
-            in IN_PROGRESS_STATE_NAMES -> CATEGORY_IN_PROGRESS
-            in PROPOSED_STATE_NAMES -> CATEGORY_PROPOSED
-            in RESOLVED_STATE_NAMES -> CATEGORY_RESOLVED
-            in COMPLETED_STATE_NAMES -> CATEGORY_COMPLETED
-            in REMOVED_STATE_NAMES -> CATEGORY_REMOVED
-            else -> CATEGORY_PROPOSED
-        }
-        stateCategoryCache[cleanState] = resolved
-        return resolved
+        return resolveRegisteredStateCategory(
+            state = state,
+            project = project,
+            workItemType = workItemType
+        ) ?: CATEGORY_PROPOSED
     }
 
     fun isTerminalOrResolvedCategory(
@@ -208,6 +202,7 @@ class AzureProcessMetadataRepository(
         backlogLevelsByProject: Map<String, List<List<String>>> = emptyMap(),
         areasByProject: Map<String, List<String>> = emptyMap(),
         iterationsByProject: Map<String, List<String>> = emptyMap(),
+        fieldsByProject: Map<String, List<CachedProjectField>> = emptyMap(),
         fetchedAtByProject: Map<String, Long> = emptyMap()
     ) {
         val normOrg = AzureAccountRepository.extractOrganization(organization)
@@ -220,6 +215,7 @@ class AzureProcessMetadataRepository(
                 backlogLevelsByProject = backlogLevelsByProject,
                 areasByProject = areasByProject,
                 iterationsByProject = iterationsByProject,
+                fieldsByProject = fieldsByProject,
                 fetchedAtByProject = fetchedAtByProject,
                 typeColors = com.example.ui.theme.getRegisteredTypeColorsHex(),
                 typeIcons = com.example.ui.theme.getRegisteredTypeIcons(),
@@ -228,6 +224,71 @@ class AzureProcessMetadataRepository(
                 schemaVersion = CachedOrganizationMetadata.CURRENT_SCHEMA_VERSION
             )
         )
+    }
+
+    /**
+     * Fetches built-in and custom work item field definitions for [project] and validates/sanitizes
+     * every field name and reference at the network boundary before returning.
+     */
+    suspend fun fetchProjectFields(
+        organization: String,
+        project: String,
+        pat: String
+    ): List<CachedProjectField> = withContext(Dispatchers.IO) {
+        val normalizedOrg = AzureAccountRepository.extractOrganization(organization)
+        val cleanProject = project.trim()
+        if (normalizedOrg.isBlank() || cleanProject.isBlank() || pat.isBlank()) {
+            return@withContext emptyList()
+        }
+        try {
+            val service = AzureDevOpsClient.createService(pat)
+            val response = service.getProjectFields(
+                organization = normalizedOrg,
+                project = cleanProject
+            )
+            if (!response.isSuccessful) return@withContext emptyList()
+            val rawFields = response.body()?.value.orEmpty()
+            val seen = HashSet<String>()
+            val result = ArrayList<CachedProjectField>()
+            for (raw in rawFields) {
+                val usage = raw.usage?.trim()?.lowercase()
+                if (!usage.isNullOrEmpty() && usage != "workitem") continue
+                val ref = WorkItemFilterPolicy.sanitizeReferenceName(raw.referenceName) ?: continue
+                val isIdentity = raw.isIdentity == true
+                val isPicklist = raw.isPicklist == true
+                val isReadOnly = raw.readOnly == true
+                val keepForFilter = WorkItemFilterPolicy.isFilterableField(
+                    referenceName = ref,
+                    fieldType = raw.type,
+                    isIdentity = isIdentity,
+                    isPicklist = isPicklist
+                )
+                val keepForForm = com.example.domain.WorkItemFormFieldPolicy.isEditableFormField(
+                    referenceName = ref,
+                    fieldType = raw.type,
+                    isIdentity = isIdentity,
+                    isPicklist = isPicklist,
+                    isReadOnly = isReadOnly
+                )
+                if (!keepForFilter && !keepForForm) continue
+                if (!seen.add(ref.lowercase())) continue
+                val displayName = WorkItemFilterPolicy.sanitizeDisplayName(raw.name, ref)
+                result.add(
+                    CachedProjectField(
+                        referenceName = ref,
+                        displayName = displayName,
+                        fieldType = raw.type?.trim()?.takeIf { it.isNotEmpty() },
+                        isIdentity = isIdentity,
+                        isPicklist = isPicklist,
+                        picklistId = WorkItemFilterPolicy.sanitizePicklistId(raw.picklistId),
+                        isReadOnly = isReadOnly
+                    )
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     suspend fun fetchProjects(organization: String, pat: String): List<String> =
@@ -707,52 +768,6 @@ class AzureProcessMetadataRepository(
         return fetchProjectBacklogMetadata(organization, project, pat).categoryMap
     }
 
-    private fun isSubtaskTypeName(type: String): Boolean {
-        val n = type.lowercase().trim()
-        return n.contains("subtask") || n.contains("sub-task") || n.contains("زیرکار")
-    }
-
-    private fun hasExactWordOrPersianToken(text: String, token: String): Boolean {
-        val cleanText = text.lowercase().trim()
-        val cleanToken = token.lowercase().trim()
-        if (cleanText == cleanToken) return true
-        val words = cleanText.split(Regex("[\\s\\-_/.(),]+")).filter { it.isNotEmpty() }
-        return cleanToken in words
-    }
-
-    private fun fallbackBacklogTierScoreByName(type: String): Int? {
-        val n = type.lowercase().trim()
-        return when {
-            n.contains("initiative") || n.contains("theme") -> 0
-            n.contains("epic") || hasExactWordOrPersianToken(n, "هدف") || hasExactWordOrPersianToken(n, "اهداف") ||
-                n.contains("حماسه") || hasExactWordOrPersianToken(n, "goal") ||
-                hasExactWordOrPersianToken(n, "objective") || hasExactWordOrPersianToken(n, "کلان") -> 10
-            n.contains("feature") || n.contains("ویژگی") || n.contains("قابلیت") ||
-                n.contains("امکانات") || n.contains("deliverable") -> 20
-            n.contains("user story") || n.contains("story") || n.contains("product backlog item") ||
-                n.contains("backlog item") || n.contains("requirement") || n.contains("داستان کاربر") ||
-                n.contains("داستان") || n.contains("نیازمندی") || hasExactWordOrPersianToken(n, "پروژه") ||
-                n.contains("خواسته") -> 30
-            isSubtaskTypeName(n) -> 50
-            hasExactWordOrPersianToken(n, "task") || hasExactWordOrPersianToken(n, "tasks") ||
-                hasExactWordOrPersianToken(n, "کار") || hasExactWordOrPersianToken(n, "کارها") ||
-                hasExactWordOrPersianToken(n, "وظیفه") || hasExactWordOrPersianToken(n, "اقدام") -> 40
-            else -> null
-        }
-    }
-
-    private fun typeDisplayTieBreakerWithinLevel(type: String): Int {
-        val tier = fallbackBacklogTierScoreByName(type)
-        val n = type.lowercase().trim()
-        return when {
-            tier == 30 -> 0
-            tier == 40 -> 0
-            n.contains("bug") || n.contains("باگ") || n.contains("خطا") || n.contains("ایراد") -> 1
-            n.contains("issue") || n.contains("مسئله") || n.contains("impediment") || n.contains("مانع") -> 1
-            else -> 2
-        }
-    }
-
     fun resolveOrderedBacklogLevels(
         activeTypes: List<String>,
         categoryMap: Map<String, String> = emptyMap(),
@@ -842,12 +857,6 @@ class AzureProcessMetadataRepository(
         if (cleanedActive.isEmpty()) return emptyList()
 
         val tierScores = mutableMapOf<String, Int>()
-        for (type in cleanedActive) {
-            val scoreByName = fallbackBacklogTierScoreByName(type)
-            if (scoreByName != null) {
-                tierScores[type] = scoreByName
-            }
-        }
 
         if (projectWorkItems.isNotEmpty()) {
             val byId = projectWorkItems.associateBy { it.id }
@@ -896,10 +905,7 @@ class AzureProcessMetadataRepository(
             .toSortedMap()
             .values
             .map { levelList ->
-                levelList.distinctBy { it.lowercase() }.sortedWith(
-                    compareBy<String> { typeDisplayTieBreakerWithinLevel(it) }
-                        .thenBy { it.lowercase() }
-                )
+                levelList.distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
             }
     }
 
@@ -912,7 +918,6 @@ class AzureProcessMetadataRepository(
     ): Boolean {
         val cleanType = type.trim()
         if (cleanType.isBlank()) return true
-        if (isSubtaskTypeName(cleanType)) return true
 
         val backlogLevels = resolveOrderedBacklogLevels(
             activeTypes = activeTypes,
@@ -945,10 +950,7 @@ class AzureProcessMetadataRepository(
         )
         val inBacklogLower = backlogLevels.flatten().map { it.lowercase() }.toSet()
         val unmappedTypes = cleanedTypes.filter { it.lowercase() !in inBacklogLower }
-            .sortedWith(
-                compareBy<String> { typeDisplayTieBreakerWithinLevel(it) }
-                    .thenBy { it.lowercase() }
-            )
+            .sortedBy { it.lowercase() }
 
         return if (unmappedTypes.isNotEmpty()) {
             backlogLevels + listOf(unmappedTypes)
@@ -1320,30 +1322,6 @@ class AzureProcessMetadataRepository(
             }
         } catch (_: Exception) {
             emptyMap()
-        }
-    }
-
-    fun getKnownProjectProcessHierarchy(project: String): Map<String, List<String>> {
-        return mapOf(
-            "Epic" to listOf("New", "Active", "Resolved", "Closed"),
-            "Feature" to listOf("New", "Active", "Resolved", "Closed"),
-            "User Story" to listOf("New", "Active", "Resolved", "Closed"),
-            "Task" to listOf("To Do", "In Progress", "Done"),
-            "Bug" to listOf("New", "Active", "Resolved", "Closed")
-        )
-    }
-
-    fun getStandardProcessStates(type: String): List<String> {
-        val clean = type.lowercase().trim()
-        return when {
-            clean.contains("bug") || clean.contains("باگ") -> listOf("New", "Active", "Resolved", "Closed")
-            clean.contains("task") || clean.contains("وظیفه") -> listOf("To Do", "In Progress", "Done")
-            clean.contains("کار") -> listOf("کارها", "امروز", "تکمیل", "منتفی")
-            clean.contains("story") || clean.contains("داستان") -> listOf("New", "Active", "Resolved", "Closed")
-            clean.contains("feature") || clean.contains("ویژگی") -> listOf("New", "Active", "Resolved", "Closed")
-            clean.contains("epic") || clean.contains("هدف") -> listOf("New", "Active", "Resolved", "Closed")
-            clean.contains("issue") -> listOf("To Do", "Doing", "Done")
-            else -> listOf("New", "Active", "Closed")
         }
     }
 }

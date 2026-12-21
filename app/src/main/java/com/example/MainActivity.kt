@@ -45,10 +45,12 @@ class MainActivity : ComponentActivity() {
         workItemsViewModel
         notificationsViewModel
         handleNotificationIntent(intent)
-        // Poll for notifications only while the app is visible; WorkManager covers the background.
+        // Refresh board state (throttled) and poll notifications only while the app is visible;
+        // WorkManager covers background notifications.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                notificationsViewModel.runForegroundPolling()
+                launch { workItemsViewModel.refreshOnForegroundResume() }
+                launch { notificationsViewModel.runForegroundPolling() }
             }
         }
         setContent {

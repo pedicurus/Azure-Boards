@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel.delegates
 
+import com.example.data.model.CachedProjectField
 import com.example.data.repository.AzureDevOpsRepository
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.expandAndSortHierarchyPaths
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findProjectAreas
@@ -37,6 +38,9 @@ class WorkItemProcessDelegate(
     private val _projectIterationsMap = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     val projectIterationsMap: StateFlow<Map<String, List<String>>> = _projectIterationsMap.asStateFlow()
 
+    private val _projectFieldsMap = MutableStateFlow<Map<String, List<CachedProjectField>>>(emptyMap())
+    val projectFieldsMap: StateFlow<Map<String, List<CachedProjectField>>> = _projectFieldsMap.asStateFlow()
+
     /** Fetches currently running, by lower-case "org|project" key; later callers wait for them. */
     private val inFlightFetches = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
@@ -60,13 +64,15 @@ class WorkItemProcessDelegate(
         categoryMap: Map<String, Map<String, String>>,
         backlogLevelsMap: Map<String, List<List<String>>>,
         areasMap: Map<String, List<String>>,
-        iterationsMap: Map<String, List<String>>
+        iterationsMap: Map<String, List<String>>,
+        fieldsMap: Map<String, List<CachedProjectField>> = _projectFieldsMap.value
     ) {
         _projectProcessMap.value = processMap
         _projectCategoryMap.value = categoryMap
         _projectBacklogLevelsMap.value = backlogLevelsMap
         _projectAreasMap.value = areasMap
         _projectIterationsMap.value = iterationsMap
+        _projectFieldsMap.value = fieldsMap
     }
 
     /**
@@ -114,6 +120,7 @@ class WorkItemProcessDelegate(
         coroutineScope {
             val processDeferred = async { repository.fetchProjectProcessHierarchy(normOrg, cleanProject, pat) }
             val classificationDeferred = async { repository.fetchProjectClassificationPaths(normOrg, cleanProject, pat) }
+            val fieldsDeferred = async { repository.fetchProjectFields(normOrg, cleanProject, pat) }
 
             val processHierarchy = processDeferred.await()
             val activeTypes = processHierarchy.keys
@@ -126,6 +133,7 @@ class WorkItemProcessDelegate(
                 activeTypesHint = activeTypes
             )
             val (areas, iterations) = classificationDeferred.await()
+            val projectFields = fieldsDeferred.await()
 
             val categoryMap = backlogMeta.categoryMap
             val backlogLevels = backlogMeta.orderedBacklogLevels
@@ -154,6 +162,9 @@ class WorkItemProcessDelegate(
             if (iterations.isNotEmpty()) {
                 _projectIterationsMap.value = _projectIterationsMap.value + (scopedKey to iterations)
             }
+            if (projectFields.isNotEmpty()) {
+                _projectFieldsMap.value = _projectFieldsMap.value + (scopedKey to projectFields)
+            }
             // Repositories return empty results on network errors: only a real result is "fresh".
             if (processHierarchy.isNotEmpty()) {
                 fetchedAtByProject[freshnessKey] = System.currentTimeMillis()
@@ -166,6 +177,7 @@ class WorkItemProcessDelegate(
                 backlogLevelsByProject = _projectBacklogLevelsMap.value,
                 areasByProject = _projectAreasMap.value,
                 iterationsByProject = _projectIterationsMap.value,
+                fieldsByProject = _projectFieldsMap.value,
                 fetchedAtByProject = fetchedAtByProject.toMap()
             )
         }
@@ -200,6 +212,7 @@ class WorkItemProcessDelegate(
         _projectBacklogLevelsMap.value = emptyMap()
         _projectAreasMap.value = emptyMap()
         _projectIterationsMap.value = emptyMap()
+        _projectFieldsMap.value = emptyMap()
     }
 
     companion object {

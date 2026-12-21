@@ -19,8 +19,8 @@ android {
     applicationId = "com.aistudio.azureboards.tkfqvm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 5
-    versionName = "5.0.1"
+    versionCode = 6
+    versionName = "6.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

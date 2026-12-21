@@ -50,6 +50,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -70,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -78,7 +80,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.model.WorkItem
+import com.example.domain.WorkItemFormFieldPolicy
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
 import com.example.ui.theme.NeumorphicBg
 import com.example.ui.theme.NeumorphicTeal
 import com.example.ui.theme.NeumorphicTealLight
@@ -119,11 +124,19 @@ fun WorkItemCreateSheet(
         tags: List<String>,
         areaPath: String?,
         iterationPath: String?,
+        extraFields: Map<String, String>,
         onResult: (Result<WorkItem>) -> Unit
     ) -> Unit,
     onAddChildWorkItem: (parent: WorkItem, title: String, childType: String, initialState: String) -> Unit,
     onUpdateWorkItem: (WorkItem) -> Unit,
     onDismiss: () -> Unit,
+    isLoadingMetadata: Boolean = false,
+    onRetryLoadMetadata: () -> Unit = {},
+    availableFormFields: List<FormFieldDefinition> = emptyList(),
+    pinnedFormFieldRefs: List<String> = emptyList(),
+    formFieldOptionsByRef: Map<String, List<String>> = emptyMap(),
+    onTogglePinnedFormField: (String) -> Unit = {},
+    onClearPinnedFormFields: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val createScrollState = rememberScrollState()
@@ -152,6 +165,13 @@ fun WorkItemCreateSheet(
             onAddChildWorkItem = onAddChildWorkItem,
             onUpdateWorkItem = onUpdateWorkItem,
             onDismiss = onDismiss,
+            isLoadingMetadata = isLoadingMetadata,
+            onRetryLoadMetadata = onRetryLoadMetadata,
+            availableFormFields = availableFormFields,
+            pinnedFormFieldRefs = pinnedFormFieldRefs,
+            formFieldOptionsByRef = formFieldOptionsByRef,
+            onTogglePinnedFormField = onTogglePinnedFormField,
+            onClearPinnedFormFields = onClearPinnedFormFields,
             scrollState = createScrollState,
             onExpandRequest = requestExpand,
             modifier = Modifier.fillMaxSize()
@@ -185,42 +205,50 @@ fun FigmaCreateWorkItemView(
         tags: List<String>,
         areaPath: String?,
         iterationPath: String?,
+        extraFields: Map<String, String>,
         onResult: (Result<WorkItem>) -> Unit
     ) -> Unit,
     onAddChildWorkItem: (parent: WorkItem, title: String, childType: String, initialState: String) -> Unit,
     onUpdateWorkItem: (WorkItem) -> Unit,
     onDismiss: () -> Unit,
+    isLoadingMetadata: Boolean = false,
+    onRetryLoadMetadata: () -> Unit = {},
+    availableFormFields: List<FormFieldDefinition> = emptyList(),
+    pinnedFormFieldRefs: List<String> = emptyList(),
+    formFieldOptionsByRef: Map<String, List<String>> = emptyMap(),
+    onTogglePinnedFormField: (String) -> Unit = {},
+    onClearPinnedFormFields: () -> Unit = {},
     scrollState: ScrollState = rememberScrollState(),
     onExpandRequest: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val typeOptions = remember(availableTypes) {
-        availableTypes.ifEmpty { listOf("Epic", "Feature", "User Story", "Task", "Bug") }
+        availableTypes
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
     }
 
     var selectedType by remember(typeOptions, initialType) {
         val initial = initialType?.takeIf { candidate ->
             typeOptions.any { it.equals(candidate, ignoreCase = true) }
-        } ?: typeOptions.first()
+        } ?: typeOptions.firstOrNull().orEmpty()
         mutableStateOf(initial)
     }
 
     val stateOptions = remember(project, selectedType) {
-        val raw = getStatesForType(project, selectedType)
-            .filterNot { it.equals("All", ignoreCase = true) }
-        if (raw.isNotEmpty()) {
-            raw.distinct()
+        if (selectedType.isBlank()) {
+            emptyList()
         } else {
-            when {
-                selectedType.contains("هدف") -> listOf("اهداف", "در راه", "تکمیل")
-                selectedType.contains("کار") -> listOf("کارها", "امروز", "تکمیل", "منتفی")
-                else -> listOf("New", "To Do", "Active", "In Progress", "Done")
-            }
+            getStatesForType(project, selectedType)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+                .distinctBy { it.lowercase() }
         }
     }
 
     var currentState by remember(selectedType, stateOptions) {
-        mutableStateOf(stateOptions.firstOrNull() ?: "New")
+        mutableStateOf(stateOptions.firstOrNull().orEmpty())
     }
     var titleInput by remember { mutableStateOf("") }
     var titleError by remember { mutableStateOf<String?>(null) }
@@ -243,6 +271,47 @@ fun FigmaCreateWorkItemView(
     }
     var currentTags by remember { mutableStateOf<List<String>>(emptyList()) }
     var currentDescription by remember { mutableStateOf("") }
+    var extraFieldValues by remember(project) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var showCustomizeFieldsSheet by remember { mutableStateOf(false) }
+
+    val visibleFormFields = remember(availableFormFields, pinnedFormFieldRefs) {
+        WorkItemFormFieldPolicy.resolveVisibleFormFields(
+            availableFields = availableFormFields,
+            pinnedRefs = pinnedFormFieldRefs,
+            includePopulatedItemFields = false
+        )
+    }
+
+    fun findFirstExtraFieldValidationError(): String? {
+        for (visibleField in visibleFormFields) {
+            val ref = visibleField.definition.referenceName
+            val rawVal = extraFieldValues.entries
+                .firstOrNull { it.key.equals(ref, ignoreCase = true) }
+                ?.value
+                .orEmpty()
+            val error = WorkItemFormFieldPolicy.validateDraftValue(visibleField.definition, rawVal)
+            if (error != null) {
+                return "${visibleField.definition.displayName}: $error"
+            }
+        }
+        return null
+    }
+
+    fun buildSanitizedExtraFieldsForSubmit(): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        for (visibleField in visibleFormFields) {
+            val def = visibleField.definition
+            val rawVal = extraFieldValues.entries
+                .firstOrNull { it.key.equals(def.referenceName, ignoreCase = true) }
+                ?.value
+                ?.trim()
+                .orEmpty()
+            if (rawVal.isEmpty()) continue
+            val sanitized = WorkItemFormFieldPolicy.sanitizeFormFieldValue(rawVal, def.kind) ?: continue
+            result[def.referenceName] = sanitized
+        }
+        return result
+    }
 
     var savedParentId by remember { mutableStateOf<Int?>(null) }
     var fallbackSavedParent by remember { mutableStateOf<WorkItem?>(null) }
@@ -278,18 +347,20 @@ fun FigmaCreateWorkItemView(
     }
     var newChildTitleInput by remember { mutableStateOf("") }
     var newChildSelectedType by remember(selectedType, allowedChildTypes) {
-        mutableStateOf(allowedChildTypes.firstOrNull() ?: "کار")
+        mutableStateOf(allowedChildTypes.firstOrNull().orEmpty())
     }
     val newChildTypeStates = remember(project, newChildSelectedType, allowedChildTypes) {
-        getStatesForType(project, newChildSelectedType)
-            .filterNot { it.equals("All", ignoreCase = true) }
-            .ifEmpty {
-                if (newChildSelectedType.contains("کار")) listOf("کارها", "امروز", "تکمیل", "منتفی")
-                else listOf("To Do", "In Progress", "Done")
-            }
+        if (newChildSelectedType.isBlank()) {
+            emptyList()
+        } else {
+            getStatesForType(project, newChildSelectedType)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+                .distinctBy { it.lowercase() }
+        }
     }
     var newChildSelectedState by remember(newChildSelectedType, newChildTypeStates) {
-        mutableStateOf(newChildTypeStates.firstOrNull() ?: "New")
+        mutableStateOf(newChildTypeStates.firstOrNull().orEmpty())
     }
 
     val assigneeOptions = remember(availableAssignees, currentAssignee) {
@@ -313,9 +384,26 @@ fun FigmaCreateWorkItemView(
         updatedAreaPath: String = currentAreaPath,
         updatedIterationPath: String = currentIterationPath,
         updatedTags: List<String> = currentTags,
-        updatedDescription: String = currentDescription
+        updatedDescription: String = currentDescription,
+        updatedExtraFields: Map<String, String> = extraFieldValues
     ) {
         val existing = savedParent ?: return
+        val validExtraFields = LinkedHashMap<String, String>()
+        val defsByLower = visibleFormFields.associateBy { it.definition.referenceName.lowercase() }
+        for ((ref, rawVal) in updatedExtraFields) {
+            val def = defsByLower[ref.lowercase()]?.definition
+            if (def != null && WorkItemFormFieldPolicy.validateDraftValue(def, rawVal) != null) {
+                continue
+            }
+            val trimmed = rawVal.trim()
+            if (trimmed.isNotEmpty()) {
+                validExtraFields[def?.referenceName ?: ref] = trimmed
+            }
+        }
+        val (resolvedPriority, resolvedCustomFields) = WorkItemFormFieldPolicy.applyEditableValuesToItemFields(
+            existingCustomFields = existing.customFields,
+            updatedEditableValues = validExtraFields
+        )
         val updated = existing.copy(
             title = updatedTitle.trim().ifBlank { existing.title },
             state = updatedState,
@@ -323,7 +411,9 @@ fun FigmaCreateWorkItemView(
             areaPath = updatedAreaPath,
             iterationPath = updatedIterationPath,
             tags = updatedTags,
-            description = updatedDescription
+            description = updatedDescription,
+            priority = resolvedPriority,
+            customFields = resolvedCustomFields
         )
         fallbackSavedParent = updated
         onUpdateWorkItem(updated)
@@ -411,6 +501,11 @@ fun FigmaCreateWorkItemView(
                             titleError = "Title is required"
                             return@Button
                         }
+                        val fieldValidationError = findFirstExtraFieldValidationError()
+                        if (fieldValidationError != null) {
+                            saveError = fieldValidationError
+                            return@Button
+                        }
                         if (savedParent != null) {
                             pushUpdateIfAlreadySaved()
                             onDismiss()
@@ -426,7 +521,8 @@ fun FigmaCreateWorkItemView(
                                 currentDescription,
                                 currentTags,
                                 currentAreaPath,
-                                currentIterationPath
+                                currentIterationPath,
+                                buildSanitizedExtraFieldsForSubmit()
                             ) { result ->
                                 isSaving = false
                                 result.fold(
@@ -440,7 +536,7 @@ fun FigmaCreateWorkItemView(
                             }
                         }
                     },
-                    enabled = !isSaving,
+                    enabled = !isSaving && (savedParent != null || selectedType.isNotBlank()),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = NeumorphicTeal,
@@ -504,44 +600,93 @@ fun FigmaCreateWorkItemView(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Surface(
-                    color = Color(0xFFF8FAFC),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, SurfaceBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .testTag("create_type_capsule_row")
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                if (typeOptions.isEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 3.dp, vertical = 3.dp)
-                            .horizontalScroll(rememberScrollState())
+                            .fillMaxWidth()
+                            .testTag("create_types_empty_state")
                     ) {
-                        typeOptions.forEach { type ->
-                            val isSelected = selectedType.equals(type, ignoreCase = true)
-                            val chipColor = getAzureTypeColor(type)
-                            val chipTextColor = getAzureTypeTextColor(type)
-
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(if (isSelected) chipColor else Color.Transparent)
-                                    .clickable(enabled = savedParent == null) {
-                                        selectedType = type
-                                    }
-                                    .padding(horizontal = 18.dp, vertical = 7.dp)
-                                    .testTag("create_type_option_${type}")
-                            ) {
-                                Text(
-                                    text = type,
-                                    color = if (isSelected) chipTextColor else NeumorphicTextSecondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            if (isLoadingMetadata) {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
                                 )
+                                Text(
+                                    text = stringResource(R.string.create_types_loading),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.create_types_unavailable),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = onRetryLoadMetadata,
+                                    modifier = Modifier.testTag("create_types_retry_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.create_types_retry),
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        color = Color(0xFFF8FAFC),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, SurfaceBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .testTag("create_type_capsule_row")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 3.dp, vertical = 3.dp)
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            typeOptions.forEach { type ->
+                                val isSelected = selectedType.equals(type, ignoreCase = true)
+                                val chipColor = getAzureTypeColor(type)
+                                val chipTextColor = getAzureTypeTextColor(type)
+
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(if (isSelected) chipColor else Color.Transparent)
+                                        .clickable(enabled = savedParent == null) {
+                                            selectedType = type
+                                        }
+                                        .padding(horizontal = 18.dp, vertical = 7.dp)
+                                        .testTag("create_type_option_${type}")
+                                ) {
+                                    Text(
+                                        text = type,
+                                        color = if (isSelected) chipTextColor else NeumorphicTextSecondary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
                             }
                         }
                     }
@@ -627,7 +772,8 @@ fun FigmaCreateWorkItemView(
                         text = saveError!!,
                         color = Color(0xFFDC2626),
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag("create_save_error_text")
                     )
                 }
 
@@ -643,51 +789,71 @@ fun FigmaCreateWorkItemView(
                         .testTag("create_metadata_row")
                 ) {
                     Box {
-                        val stateColor = getAzureStateColor(currentState)
-                        val stateBg = getAzureStateBadgeBg(currentState)
-                        val stateText = getAzureStateBadgeText(currentState)
-
-                        Surface(
-                            onClick = { stateMenuExpanded = true },
-                            color = stateBg,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, stateColor.copy(alpha = 0.45f)),
-                            modifier = Modifier.testTag("create_state_selector")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        if (stateOptions.isEmpty() || currentState.isBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier.testTag("create_state_auto_badge")
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(stateColor)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = currentState,
-                                    color = stateText,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Icon(
-                                    imageVector = Icons.Default.KeyboardArrowDown,
-                                    contentDescription = "Select state",
-                                    tint = stateText,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.create_state_auto_default),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
-                        }
+                        } else {
+                            val stateColor = getAzureStateColor(currentState)
+                            val stateBg = getAzureStateBadgeBg(currentState)
+                            val stateText = getAzureStateBadgeText(currentState)
 
-                        DropdownMenu(
-                            expanded = stateMenuExpanded,
-                            onDismissRequest = { stateMenuExpanded = false },
-                            containerColor = SurfaceCard,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, SurfaceBorder)
-                        ) {
+                            Surface(
+                                onClick = { stateMenuExpanded = true },
+                                color = stateBg,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, stateColor.copy(alpha = 0.45f)),
+                                modifier = Modifier.testTag("create_state_selector")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(stateColor)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = currentState,
+                                        color = stateText,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "Select state",
+                                        tint = stateText,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = stateMenuExpanded,
+                                onDismissRequest = { stateMenuExpanded = false },
+                                containerColor = SurfaceCard,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, SurfaceBorder)
+                            ) {
                             stateOptions.forEach { stateOption ->
                                 val isSelected = stateOption.equals(currentState, ignoreCase = true)
                                 val optionColor = getAzureStateColor(stateOption)
@@ -731,6 +897,7 @@ fun FigmaCreateWorkItemView(
                                         pushUpdateIfAlreadySaved(updatedState = stateOption)
                                     }
                                 )
+                            }
                             }
                         }
                     }
@@ -935,6 +1102,37 @@ fun FigmaCreateWorkItemView(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(18.dp))
+
+                WorkItemAdditionalFieldsSection(
+                    visibleFields = visibleFormFields,
+                    fieldValues = extraFieldValues,
+                    fieldOptionsByRef = formFieldOptionsByRef,
+                    availablePeople = availableAssignees,
+                    fallbackRtlText = titleInput,
+                    testTagPrefix = "create",
+                    onValueChange = { field, newValue, _ ->
+                        val nextMap = LinkedHashMap<String, String>()
+                        extraFieldValues.forEach { (k, v) ->
+                            if (!k.equals(field.referenceName, ignoreCase = true)) {
+                                nextMap[k] = v
+                            }
+                        }
+                        if (!newValue.isNullOrEmpty()) {
+                            nextMap[field.referenceName] = newValue
+                        }
+                        extraFieldValues = nextMap
+                        saveError = null
+                        if (savedParent != null &&
+                            WorkItemFormFieldPolicy.validateDraftValue(field, newValue.orEmpty()) == null
+                        ) {
+                            pushUpdateIfAlreadySaved(updatedExtraFields = nextMap)
+                        }
+                    },
+                    onOpenCustomizeFields = { showCustomizeFieldsSheet = true },
+                    onExpandRequest = onExpandRequest
+                )
+
                 if (allowedChildTypes.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(18.dp))
 
@@ -983,8 +1181,8 @@ fun FigmaCreateWorkItemView(
                                     } else {
                                         titleError = null
                                         newChildTitleInput = ""
-                                        newChildSelectedType = allowedChildTypes.firstOrNull() ?: "کار"
-                                        showAddChildDialog = true
+                                        newChildSelectedType = allowedChildTypes.firstOrNull().orEmpty()
+                                        showAddChildDialog = newChildSelectedType.isNotBlank()
                                     }
                                 }
                                 .testTag("create_add_child_button")
@@ -1177,7 +1375,11 @@ fun FigmaCreateWorkItemView(
                     onClick = {
                         val trimmedChildTitle = newChildTitleInput.trim()
                         val trimmedParentTitle = titleInput.trim()
-                        if (trimmedChildTitle.isNotEmpty() && trimmedParentTitle.isNotEmpty()) {
+                        if (trimmedChildTitle.isNotEmpty() &&
+                            trimmedParentTitle.isNotEmpty() &&
+                            selectedType.isNotBlank() &&
+                            newChildSelectedType.isNotBlank()
+                        ) {
                             val childTypeToCreate = newChildSelectedType
                             val childStateToCreate = newChildSelectedState
                             showAddChildDialog = false
@@ -1191,6 +1393,11 @@ fun FigmaCreateWorkItemView(
                                     childStateToCreate
                                 )
                             } else {
+                                val fieldValidationError = findFirstExtraFieldValidationError()
+                                if (fieldValidationError != null) {
+                                    saveError = fieldValidationError
+                                    return@TextButton
+                                }
                                 isSaving = true
                                 saveError = null
                                 onCreateWorkItem(
@@ -1202,7 +1409,8 @@ fun FigmaCreateWorkItemView(
                                     currentDescription,
                                     currentTags,
                                     currentAreaPath,
-                                    currentIterationPath
+                                    currentIterationPath,
+                                    buildSanitizedExtraFieldsForSubmit()
                                 ) { result ->
                                     isSaving = false
                                     result.fold(
@@ -1319,6 +1527,24 @@ fun FigmaCreateWorkItemView(
                 showAddTagDialog = false
             },
             onDismiss = { showAddTagDialog = false }
+        )
+    }
+
+    if (showCustomizeFieldsSheet) {
+        val fieldsWithValues = remember(extraFieldValues) {
+            extraFieldValues.entries
+                .filter { it.value.isNotBlank() }
+                .map { it.key }
+                .toSet()
+        }
+        CustomizeFormFieldsBottomSheet(
+            projectName = project,
+            availableFields = availableFormFields,
+            pinnedFieldRefs = pinnedFormFieldRefs,
+            fieldsWithValues = fieldsWithValues,
+            onToggleField = onTogglePinnedFormField,
+            onClearAllPinned = onClearPinnedFormFields,
+            onDismiss = { showCustomizeFieldsSheet = false }
         )
     }
 }

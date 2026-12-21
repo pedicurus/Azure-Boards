@@ -14,7 +14,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -127,31 +129,6 @@ class AzureNotificationsRepository(
         cal.set(Calendar.SECOND, 0)
         cal.set(Calendar.MILLISECOND, 0)
         return cal.timeInMillis
-    }
-
-    suspend fun removeAssignedNotificationForWorkItem(
-        organization: String,
-        workItemId: Int
-    ): CachedNotificationsState = withContext(Dispatchers.IO) {
-        val normOrg = AzureAccountRepository.extractOrganization(organization)
-        val current = getCachedNotificationsStateSync(normOrg)
-        val updatedList = current.notifications.filterNot { item ->
-            item.category == NotificationCategory.ASSIGNED && item.workItemId == workItemId
-        }
-        val updatedKnownMap = current.knownAssignedItemStates.toMutableMap().apply {
-            remove(workItemId.toString())
-        }
-        if (updatedList.size == current.notifications.size &&
-            updatedKnownMap.size == current.knownAssignedItemStates.size
-        ) {
-            return@withContext current
-        }
-        val updated = current.copy(
-            notifications = updatedList,
-            knownAssignedItemStates = updatedKnownMap
-        )
-        localStore.saveNotificationsState(updated)
-        updated
     }
 
     private val fractionalSecondsRegex = Regex("\\.(\\d{1,9})(Z|[+-]\\d{2}:?\\d{2})?$")
@@ -495,11 +472,12 @@ class AzureNotificationsRepository(
             )
         }
 
-        // Hydrate missing @Me assigned items BEFORE resolving fallback user identity and running mention WIQL queries
-        val missingAssignedIds = assignedToMeServerIds.filter { it !in itemsById }.take(100)
-        if (missingAssignedIds.isNotEmpty()) {
+        // Refresh server-assigned @Me items so server rules or automations that changed
+        // assignee or ChangedDate are reflected even when an item is already cached locally.
+        val assignedIdsToRefresh = assignedToMeServerIds.take(100)
+        if (assignedIdsToRefresh.isNotEmpty()) {
             runCatching {
-                val rawBatch = AzureWorkItemParser.hydrateRawItemsByIds(service, normOrg, missingAssignedIds)
+                val rawBatch = AzureWorkItemParser.hydrateRawItemsByIds(service, normOrg, assignedIdsToRefresh)
                 val parsedBatch = AzureWorkItemParser.parseAndLinkRawWorkItems(rawBatch)
                 parsedBatch.forEach { item ->
                     itemsById[item.id] = item
@@ -884,6 +862,7 @@ class AzureNotificationsRepository(
             lastCheckedChangedDateIso = listOfNotNull(maxObservedChangedIso, currentState.lastCheckedChangedDateIso, nowIso).maxOrNull()
         )
 
+        coroutineContext.ensureActive()
         localStore.saveNotificationsState(currentState)
 
         NotificationSyncOutcome(

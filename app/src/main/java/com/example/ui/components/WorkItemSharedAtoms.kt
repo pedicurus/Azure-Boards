@@ -115,27 +115,26 @@ enum class ChildFilterCategory(val label: String) {
     DONE("Done")
 }
 
-fun matchesChildFilter(state: String?, filter: ChildFilterCategory): Boolean {
+fun matchesChildFilter(
+    state: String?,
+    filter: ChildFilterCategory,
+    project: String? = null,
+    workItemType: String? = null
+): Boolean {
     if (filter == ChildFilterCategory.ALL) return true
-    val clean = state?.trim()?.lowercase() ?: ""
-    val isDone = clean.contains("done") || clean.contains("close") ||
-        clean.contains("resolved") || clean.contains("completed") ||
-        clean.contains("finished") || clean.contains("تکمیل") ||
-        clean.contains("بسته") || clean.contains("پایان") ||
-        clean.contains("remove") || clean.contains("منتفی") ||
-        clean.contains("لغو") || clean.contains("cut")
-
-    val isNotStarted = clean.contains("new") || clean.contains("to do") ||
-        clean.contains("todo") || clean.contains("proposed") ||
-        clean.contains("approved") || clean.contains("open") ||
-        clean.contains("design") || clean.contains("کارها") ||
-        clean.contains("اهداف") || clean.contains("جدید")
-
+    val category = com.example.data.repository.AzureProcessMetadataRepository
+        .resolveRegisteredStateCategory(state, project, workItemType)
     return when (filter) {
         ChildFilterCategory.ALL -> true
-        ChildFilterCategory.NOT_STARTED -> isNotStarted
-        ChildFilterCategory.DONE -> isDone
-        ChildFilterCategory.IN_PROGRESS -> !isDone && !isNotStarted
+        ChildFilterCategory.DONE ->
+            category == com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_COMPLETED ||
+                category == com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_RESOLVED ||
+                category == com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_REMOVED
+        ChildFilterCategory.IN_PROGRESS ->
+            category == com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_IN_PROGRESS
+        ChildFilterCategory.NOT_STARTED ->
+            category == null ||
+                category == com.example.data.repository.AzureProcessMetadataRepository.CATEGORY_PROPOSED
     }
 }
 
@@ -342,16 +341,12 @@ fun WorkItemCard(
 
     var stateMenuExpanded by remember { mutableStateOf(false) }
 
-    val stateOptions = remember(availableStates, workItem.state, workItem.workItemType) {
-        val cleanAvailable = availableStates.filterNot { it.equals("All", ignoreCase = true) }
-        val defaults = when {
-            workItem.workItemType.contains("هدف") -> listOf("اهداف", "در راه", "تکمیل")
-            workItem.workItemType.contains("کار") -> listOf("کارها", "امروز", "تکمیل", "منتفی")
-            else -> listOf("New", "Active", "Resolved", "Closed", "Done")
-        }
-        ((if (cleanAvailable.isNotEmpty()) cleanAvailable else defaults) + workItem.state)
-            .filterNot { it.equals("All", ignoreCase = true) }
-            .distinct()
+    val stateOptions = remember(availableStates, workItem.state) {
+        val cleanAvailable = availableStates
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+        val cleanCurrent = workItem.state.trim().takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+        (cleanAvailable + listOfNotNull(cleanCurrent)).distinctBy { it.lowercase() }
     }
 
     Card(
@@ -701,16 +696,12 @@ fun ChildWorkItemStatusRow(
     }
     var stateMenuExpanded by remember { mutableStateOf(false) }
 
-    val stateOptions = remember(availableStates, currentChildState, child.workItemType) {
-        val cleanAvailable = availableStates.filterNot { it.equals("All", ignoreCase = true) }
-        val defaults = when {
-            child.workItemType.contains("هدف") -> listOf("اهداف", "در راه", "تکمیل")
-            child.workItemType.contains("کار") -> listOf("کارها", "امروز", "تکمیل", "منتفی")
-            else -> listOf("To Do", "In Progress", "Active", "Done", "New")
-        }
-        ((if (cleanAvailable.isNotEmpty()) cleanAvailable else defaults) + currentChildState)
-            .filterNot { it.equals("All", ignoreCase = true) }
-            .distinct()
+    val stateOptions = remember(availableStates, currentChildState) {
+        val cleanAvailable = availableStates
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+        val cleanCurrent = currentChildState.trim().takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+        (cleanAvailable + listOfNotNull(cleanCurrent)).distinctBy { it.lowercase() }
     }
 
     val isTitleRtl = remember(child.title) { isAlmostPersian(child.title) }

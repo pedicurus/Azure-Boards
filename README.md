@@ -65,26 +65,33 @@ Most mobile workflows for **Azure Boards** rely on desktop-oriented browser view
 - **Stage 1 (Preview) to Stage 2 (Full Screen)**: Tapping a work item opens a smooth half-screen preview (`62%` height). Scrolling upward expands the sheet seamlessly to full height and hands residual scroll momentum directly to the content list.
 - **Locked Content Scrolling & Upper-Screen Swipe Dismissal**: Once fully expanded, touches starting in the lower two-thirds of the screen are strictly locked to content scrolling so you never accidentally pull the sheet down while reading. Swiping down from the upper one-third (including the upper `1/4`) of the screen or tapping `<` (Back) / `X` (Close) smoothly dismisses the sheet.
 - **Keyboard-Aware Auto-Expansion**: Focusing **Description** or **Discussion Comment** automatically expands the sheet to full height, locks it against collapse while the software keyboard is open, and scrolls the active input field above the keyboard.
+- **Customizable Extra Form Fields (Create & Detail)**: Pin or unpin editable built-in Azure Boards fields (*Priority*, *Severity*, *Story Points*, *Effort*, *Due Date*, etc.) and **custom project fields** (Picklist, Person, Yes/No, Number, Date, and custom Text) via the **Customize** sheet directly inside Create and Detail forms. Core fields stay fixed, chosen fields are remembered per project in AES-256-GCM encrypted local storage and shared across Create and Detail, and opening an existing work item automatically reveals any extra fields that already have values alongside your pinned ones.
 
 ### 🌳 Full Backlog Hierarchy & In-Sheet Navigation Stack
-- **Complete Process Template Support**: Browse and manage Portfolio Backlogs (*Epics*, *Features*), Requirement Backlogs (*User Stories*, *Product Backlog Items*), and Iteration Backlogs (*Tasks*, *Bugs*) with official Azure Boards iconography and color tokens.
+- **100% Dynamic Process Template Support**: Work item types, workflow states, state categories, backlog levels, colors, and icons are loaded dynamically from Azure DevOps process metadata and cached per project—supporting Agile, Scrum, Basic, CMMI, and custom/localized inherited processes without hardcoded fallback lists. When metadata is still loading or unavailable on creation, the Create sheet shows a loading/retry state and lets Azure DevOps automatically assign the process's real starting state.
 - **In-Sheet Hierarchy History Stack**: Tap any linked Parent or Child row inside the Detail sheet to inspect and edit it in place, then press the top-left **Back** button (or system back gesture) to return to the previous work item with all updates reflected live, or tap **Close (`X`)** to dismiss the sheet immediately.
 - **Parent & Child Link Management**: Link existing work items by ID or keyword, create new linked Parent/Child items of valid process types, replace an existing parent with confirmation, or unlink relations (`System.LinkTypes.Hierarchy-Reverse` / `Hierarchy-Forward`) with automated cycle and ancestor validation.
 
-### 🔍 Multi-Dimensional Filtering & Instant Search
-- **Debounced Keyword & Numeric ID Search**: Filter work items by title, numeric ID (`#123`), description, tags, or assignee with adaptive `180ms` search debouncing during rapid typing and instant `0ms` reset when cleared.
+### 🔍 Type-Aware Customizable Filtering & Instant Search
+- **Clean Default Header & Per-Project Filter Bar**: The customizable filter bar starts collapsed behind **Show Filters** by default while **Work Item Type** and **State** rows stay visible. When expanded, **+ Filters** appears first followed by your active filters; tap it to add or remove structured built-in Azure Boards fields (*Assigned To*, *Area*, *Iteration*, *Tags*, *Priority*, *Created By*, *Reason*, *Created Date*, *Changed Date*, *Due Date*, *Story Points*, *Effort*, etc.) and structured **custom Azure DevOps fields** (dropdown picklists, people, yes/no, numbers, dates; free-text fields are excluded in favor of the main search bar). Each field automatically displays its recognized type (*Person*, *Picklist*, *Tags*, *Hierarchy*, *Yes / No*, *Number*, *Date*) using Azure DevOps field metadata with an offline fallback. Filter layouts are saved per project in AES-256-GCM encrypted local storage and wiped on sign-out or organization removal.
+- **Type-Specific Filter Controls**:
+  - **People, Picklists & Tags**: Searchable multi-select pickers supporting **Unassigned** / **Not Set**.
+  - **Yes / No (Boolean)**: Instant one-tap single-select (*All*, *Yes*, *No*, *Not Set*).
+  - **Numbers** (*Effort*, *Story Points*, custom integers/decimals): **Min–Max range** or **Exact value** plus *Not Set*.
+  - **Date & Time Fields** (*Created Date*, *Changed Date*, *Due Date*, custom dates): Quick presets (*Today*, *Last 7 days*, *Last 30 days*, *This month*) plus custom **From–To** calendar range and *Not Set*.
+  - **Area & Iteration Paths**: Expandable hierarchy tree pickers (`Project\Team\Sprint`).
+- **Debounced Keyword & Numeric ID Search**: Filter work items by title, numeric ID (`#123`), description, tags, assignee, or custom field values with adaptive `180ms` search debouncing during rapid typing and instant `0ms` reset when cleared.
 - **Backlog-Ordered Type & State Filters**: Filter by Work Item Type (automatically ordered from highest backlog level to lowest) and State (*Proposed*, *Active/In Progress*, *Resolved*, *Closed/Done*, *Removed*).
-- **Interactive Area & Iteration Tree Pickers**: Navigate deeply nested Area Paths and Iteration Paths (`Project\Team\Sprint`) via expandable tree dialogs.
-- **Assignee Autocomplete**: Filter by team member or specifically isolate **Unassigned** work items.
 
 ### 💬 Discussions & Floating `@Mention` Autocomplete
 - **Chronological Discussion Feed**: Read and post work item comments with HTML rendering, clickable links, highlighted `@mentions`, and automatic RTL/Persian text alignment.
 - **Above-Keyboard `@Mention` Bar**: Typing `@` in a comment surfaces a floating suggestion bar docked above the keyboard with team member avatars, display names, and email previews powered by a precomputed people index.
 
 ### 🔔 Smart Notifications Center & System Push Alerts
-- **Assigned & Mentioned Feeds**: Dedicated Notifications screen displaying the 10 most recent work items **Assigned** to you and the 10 most recent comments where you were **@Mentioned**.
+- **Assigned & Mentioned Feeds**: Dedicated Notifications screen displaying work items **Assigned** to you and comments where you were **@Mentioned**, with the **Assigned To** feed strictly synchronized from Azure DevOps server pulls so built-in work item rules and server automations always determine final ownership.
 - **Zero-Configuration Identity Discovery**: Automatically resolves your Azure DevOps profile from your Personal Access Token (PAT) and runs native `@Me` WIQL queries.
 - **Native Push Channels & Deep-Linking**: Periodic background sync via AndroidX `WorkManager` posts notifications to dedicated Android 13+ channels (**Assigned Work Items** and **Discussion Mentions**). Tapping any system alert deep-links directly into that work item's Detail sheet.
+- **Authoritative Server Sync, Version-Safe Merging & Timeout Recovery**: Edits made from the Board or Notifications resolve the target teammate identity, update the board and Detail sheet optimistically, and adopt authoritative Azure DevOps PATCH responses (including synchronous rule overrides). Incoming background sync batches are guarded by server revision (`System.Rev`) and `ChangedDate` checks (`WorkItemSyncPolicy`) so stale responses never overwrite newer states, delta refreshes hydrate changed items without a 60-item cap using a 1-day UTC watermark buffer, returning to the app triggers a throttled quiet board refresh, and timed-out save requests verify server state before reverting.
 
 ### 🏢 Multi-Organization Support & Instant Cold Starts
 - **Multi-Organization Switcher**: Connect multiple Azure DevOps organizations with independent PAT credentials, switch active organizations in a single tap, and configure default organization and project startup preferences.
@@ -118,7 +125,7 @@ flowchart TD
         Session["SessionManager (Shared StateFlows & Callbacks)"]
         StreamDel["WorkItemStreamDelegate (Snapshot Restore, Delta Sync & Streaming)"]
         FilterDel["WorkItemFilterDelegate (Multi-Facet Filtering & 180ms Debounced Search)"]
-        CrudDel["WorkItemCrudDelegate (Optimistic UI & 320-400ms Debounced PATCH)"]
+        CrudDel["WorkItemCrudDelegate (Optimistic UI, Authoritative PATCH & Rollback)"]
         HierDel["WorkItemHierarchyDelegate (Parent/Child Stack, Comments & Cycle Checks)"]
         ProcDel["WorkItemProcessDelegate (Process Hierarchies, Backlog Tiers & Trees)"]
         WorkVM --> StreamDel & FilterDel & CrudDel & HierDel & ProcDel
@@ -165,6 +172,7 @@ app/src/main/java/com/example/
 │   ├── model/               # @Immutable Moshi-serializable domain models & WIQL payloads
 │   └── repository/          # AzureDevOpsRepository facade, 7 domain repositories, Parser & IdentityRegistry
 ├── di/                      # AppContainer (manual DI) & SessionManager (cross-ViewModel state bus)
+├── domain/                  # Pure Kotlin business rules (WorkItemSyncPolicy, WorkItemFilterPolicy, WorkItemFormFieldPolicy, WorkItemFilterModels, WorkItemFilterDateUtils)
 ├── notifications/           # Android 13+ channels, NotificationHelper & WorkManager notification sync
 ├── sync/                    # Background sync lifecycle facade delegating to notifications/AzureSyncWorker
 ├── ui/
@@ -174,7 +182,12 @@ app/src/main/java/com/example/
 │   │   ├── WorkItemHierarchySection.kt      # Parent/Child section & hierarchy linking dialogs
 │   │   ├── WorkItemDiscussionSection.kt     # Comment composer, @mention bar & discussion feed
 │   │   ├── WorkItemCreateSheet.kt           # New work item creation sheet
+│   │   ├── WorkItemAdditionalFieldsSection.kt # Type-aware extra field editors for Create & Detail
+│   │   ├── CustomizeFormFieldsBottomSheet.kt  # Per-project Create/Detail field customization sheet
 │   │   ├── WorkItemPickerDialogs.kt         # Assignee, Tag & Area/Iteration tree pickers
+│   │   ├── CustomizeFiltersBottomSheet.kt   # Customize Filters sheet with field type badges
+│   │   ├── WorkItemFilterChipAndListPicker.kt # Type-aware filter chips, People/Picklist/Tag & Boolean pickers
+│   │   ├── WorkItemTypedFilterDialogs.kt    # Number range/exact & Date preset/range pickers
 │   │   ├── WorkItemMentionComponents.kt     # Indexed @mention tokenizer & suggestion chips
 │   │   └── WorkItemSharedAtoms.kt           # WorkItemCard, type symbols, status rows & helpers
 │   ├── navigation/          # AzureBoardsNavHost & @Serializable type-safe routes

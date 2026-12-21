@@ -5,6 +5,7 @@ import com.example.data.model.WorkItem
 import com.example.data.model.WorkItemComment
 import com.example.data.repository.AzureDevOpsRepository
 import com.example.di.SessionManager
+import com.example.domain.WorkItemSyncPolicy
 import com.example.notifications.NotificationHelper
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findBacklogLevels
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findCategoryMap
@@ -210,20 +211,35 @@ class WorkItemHierarchyDelegate(
 
             if (missingIdsToFetch.isNotEmpty()) {
                 scope.launch {
-                    missingIdsToFetch.forEach { missingId ->
-                        val searchRes = repository.searchWorkItemsOnServer(
-                            organization = org,
-                            pat = pat,
-                            query = "#$missingId",
-                            project = project.takeIf { it.isNotBlank() }
-                        )
-                        searchRes.onSuccess { fetchedList ->
-                            if (fetchedList.isNotEmpty()) {
-                                sessionManager.onMergeHydratedWorkItemsRequested?.invoke(fetchedList)
-                                val hydratedTarget = allWorkItems.value.firstOrNull { it.id == item.id }
-                                    ?: fetchedList.firstOrNull { it.id == item.id }
-                                if (hydratedTarget != null && _selectedWorkItem.value?.id == item.id) {
-                                    _selectedWorkItem.value = hydratedTarget
+                    val fetchRes = repository.fetchWorkItemsByIds(
+                        organization = org,
+                        pat = pat,
+                        workItemIds = missingIdsToFetch
+                    )
+                    fetchRes.onSuccess { fetchedList ->
+                        if (fetchedList.isNotEmpty()) {
+                            val mergeHandler = sessionManager.onMergeHydratedWorkItemsRequested
+                            if (mergeHandler != null) {
+                                mergeHandler.invoke(fetchedList)
+                            } else {
+                                fetchedList.firstOrNull { it.id == item.id }?.let { hydrated ->
+                                    val knownServer = crudDelegate.getPreviousSyncedItem(hydrated.id)
+                                    val isStale = knownServer != null &&
+                                        WorkItemSyncPolicy.isIncomingSnapshotStale(
+                                            existingRev = knownServer.rev,
+                                            existingChangedDate = knownServer.changedDate,
+                                            incomingRev = hydrated.rev,
+                                            incomingChangedDate = hydrated.changedDate
+                                        )
+                                    if (!isStale) {
+                                        crudDelegate.recordServerSyncedItem(hydrated)
+                                        val resolved = if (crudDelegate.isPendingDirty(hydrated.id)) {
+                                            crudDelegate.mergeHydratedItemWithPendingEdit(hydrated)
+                                        } else {
+                                            hydrated
+                                        }
+                                        syncSelectedIfMatches(resolved)
+                                    }
                                 }
                             }
                         }
@@ -412,12 +428,11 @@ class WorkItemHierarchyDelegate(
         val fromItems = allItems.filter {
             it.teamProject?.equals(resolvedProj, ignoreCase = true) == true &&
                 it.workItemType.equals(workItemType, ignoreCase = true)
-        }.map { it.state }.distinct()
-        val baseStates = if (fromItems.isNotEmpty()) fromItems else repository.getStandardProcessStates(workItemType)
+        }.map { it.state.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() }
         val result = if (!currentState.isNullOrBlank()) {
-            (baseStates + currentState).distinctBy { it.lowercase() }
+            (fromItems + currentState.trim()).distinctBy { it.lowercase() }
         } else {
-            baseStates.distinctBy { it.lowercase() }
+            fromItems
         }
         statesForTypeCache[cacheKey] = result
         return result
@@ -553,8 +568,8 @@ class WorkItemHierarchyDelegate(
         val resolvedType = parentType.takeIf { candidate ->
             candidate.isNotBlank() && allowedParentTypes.any { it.equals(candidate, ignoreCase = true) }
         } ?: allowedParentTypes.first()
-        val resolvedState = initialState.ifBlank {
-            getStatesForType(project, resolvedType).firstOrNull() ?: "New"
+        val resolvedState = initialState.trim().ifBlank {
+            getStatesForType(project, resolvedType).firstOrNull().orEmpty()
         }
 
         val tempId = (allWorkItems.value.maxOfOrNull { it.id } ?: 1000) + 1
@@ -602,7 +617,7 @@ class WorkItemHierarchyDelegate(
                 childId = child.id,
                 title = trimmedTitle,
                 parentType = resolvedType,
-                desiredState = resolvedState
+                desiredState = resolvedState.ifBlank { null }
             )
             result.onSuccess { createdServerParent ->
                 val finalParent = createdServerParent.copy(
@@ -828,8 +843,8 @@ class WorkItemHierarchyDelegate(
         val resolvedType = childType.takeIf { candidate ->
             candidate.isNotBlank() && allowedChildTypes.any { it.equals(candidate, ignoreCase = true) }
         } ?: allowedChildTypes.first()
-        val resolvedState = initialState.ifBlank {
-            getStatesForType(project, resolvedType).firstOrNull() ?: "New"
+        val resolvedState = initialState.trim().ifBlank {
+            getStatesForType(project, resolvedType).firstOrNull().orEmpty()
         }
 
         val tempId = (allWorkItems.value.maxOfOrNull { it.id } ?: 1000) + 1
@@ -879,7 +894,7 @@ class WorkItemHierarchyDelegate(
                 parentId = parent.id,
                 title = trimmedTitle,
                 childType = resolvedType,
-                desiredState = resolvedState
+                desiredState = resolvedState.ifBlank { null }
             )
             result.onSuccess { createdServerChild ->
                 val finalChild = createdServerChild.copy(

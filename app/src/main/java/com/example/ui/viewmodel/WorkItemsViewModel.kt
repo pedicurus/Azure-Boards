@@ -7,6 +7,10 @@ import com.example.data.model.OrganizationAccount
 import com.example.data.model.WorkItem
 import com.example.data.model.WorkItemComment
 import com.example.di.SessionManager
+import com.example.domain.WorkItemFilterModels.FieldFilterValue
+import com.example.domain.WorkItemFilterModels.FilterFieldDefinition
+import com.example.domain.WorkItemFilterModels.FilterFieldValueOptions
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
 import com.example.ui.ConnectionStatus
 import com.example.ui.state.WorkItemsUiState
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.normalizeClassificationPath
@@ -63,7 +67,8 @@ class WorkItemsViewModel(
         allWorkItems = _allWorkItems,
         filterDelegate = filterDelegate,
         onSyncSelectedWorkItem = ::onSyncSelectedWorkItem,
-        onPersistSnapshot = ::onPersistSnapshot
+        onPersistSnapshot = ::onPersistSnapshot,
+        getCurrentSelectedWorkItem = ::getCurrentSelectedWorkItem
     )
 
     private val hierarchyDelegate: WorkItemHierarchyDelegate = WorkItemHierarchyDelegate(
@@ -98,6 +103,8 @@ class WorkItemsViewModel(
         hierarchyDelegate.syncSelectedIfMatches(updated)
     }
 
+    private fun getCurrentSelectedWorkItem(): WorkItem? = hierarchyDelegate.selectedWorkItem.value
+
     private fun onPersistSnapshot(org: String?) {
         streamDelegate.persistCurrentItemsInBackground(org)
     }
@@ -107,7 +114,6 @@ class WorkItemsViewModel(
     val selectedProject: StateFlow<String?> = filterDelegate.selectedProject
     val typeFilter: StateFlow<String?> = filterDelegate.typeFilter
     val stateFilter: StateFlow<String?> = filterDelegate.stateFilter
-    val assigneeFilter: StateFlow<String?> = filterDelegate.assigneeFilter
     val areaFilter: StateFlow<String?> = filterDelegate.areaFilter
     val iterationFilter: StateFlow<String?> = filterDelegate.iterationFilter
     val availableProjects: StateFlow<List<String>> = filterDelegate.availableProjects
@@ -117,9 +123,15 @@ class WorkItemsViewModel(
     val projectFrequentTags: StateFlow<List<String>> = filterDelegate.projectFrequentTags
     val projectAreas: StateFlow<List<String>> = filterDelegate.projectAreas
     val projectIterations: StateFlow<List<String>> = filterDelegate.projectIterations
+    val availableFilterFields: StateFlow<List<FilterFieldDefinition>> = filterDelegate.availableFilterFields
+    val activeFilterFields: StateFlow<List<FilterFieldDefinition>> = filterDelegate.activeFilterFields
+    val fieldFilters: StateFlow<Map<String, FieldFilterValue>> = filterDelegate.fieldFilters
+    val filterOptionsByField: StateFlow<Map<String, FilterFieldValueOptions>> = filterDelegate.filterOptionsByField
+    val availableFormFields: StateFlow<List<FormFieldDefinition>> = filterDelegate.availableFormFields
+    val pinnedFormFieldRefs: StateFlow<List<String>> = filterDelegate.pinnedFormFieldRefs
+    val formFieldOptionsByRef: StateFlow<Map<String, List<String>>> = filterDelegate.formFieldOptionsByRef
     val hasMoreItems: StateFlow<Boolean> = filterDelegate.hasMoreItems
     val filteredWorkItems: StateFlow<List<WorkItem>> = filterDelegate.filteredWorkItems
-    val totalWorkItemsCount: StateFlow<Int> = filterDelegate.totalWorkItemsCount
 
     // Stream & Sync StateFlows
     val isLoading: StateFlow<Boolean> = streamDelegate.isLoading
@@ -143,12 +155,10 @@ class WorkItemsViewModel(
         sessionManager.organizations,
         filteredWorkItems,
         _allWorkItems,
-        totalWorkItemsCount,
         searchQuery,
         typeFilter,
         stateFilter,
         selectedProject,
-        assigneeFilter,
         areaFilter,
         iterationFilter,
         availableTypes,
@@ -158,6 +168,10 @@ class WorkItemsViewModel(
         projectFrequentTags,
         projectAreas,
         projectIterations,
+        activeFilterFields,
+        availableFilterFields,
+        fieldFilters,
+        filterOptionsByField,
         isLoading,
         isLoadingMore,
         isSearchingServer,
@@ -170,7 +184,10 @@ class WorkItemsViewModel(
         selectedWorkItemParent,
         selectedWorkItemChildren,
         selectedWorkItemComments,
-        isLoadingComments
+        isLoadingComments,
+        availableFormFields,
+        pinnedFormFieldRefs,
+        formFieldOptionsByRef
     ) { values: Array<Any?> ->
         val status = values[0] as ConnectionStatus
         val defOrg = values[1] as String?
@@ -186,31 +203,36 @@ class WorkItemsViewModel(
             organization = activeOrg,
             workItems = values[3] as List<WorkItem>,
             allWorkItems = values[4] as List<WorkItem>,
-            totalCount = values[5] as Int,
-            searchQuery = values[6] as String,
-            selectedType = values[7] as String?,
-            selectedState = values[8] as String?,
-            selectedProject = values[9] as String?,
-            selectedAssignee = values[10] as String?,
-            selectedArea = values[11] as String?,
-            selectedIteration = values[12] as String?,
-            availableTypes = values[13] as List<String>,
-            availableStates = values[14] as List<String>,
-            availableProjects = values[15] as List<String>,
-            availableAssignees = values[16] as List<String>,
-            availableTags = values[17] as List<String>,
-            availableAreas = values[18] as List<String>,
-            availableIterations = values[19] as List<String>,
-            isLoading = values[20] as Boolean,
-            isLoadingMore = values[21] as Boolean,
-            isSearchingServer = values[22] as Boolean,
-            isPullRefreshing = values[23] as Boolean,
-            hasMoreItems = values[24] as Boolean,
-            selectedWorkItem = values[25] as WorkItem?,
-            selectedWorkItemParent = values[26] as WorkItem?,
-            childWorkItems = values[27] as List<WorkItem>,
-            selectedWorkItemComments = values[28] as List<WorkItemComment>,
-            isLoadingComments = values[29] as Boolean
+            searchQuery = values[5] as String,
+            selectedType = values[6] as String?,
+            selectedState = values[7] as String?,
+            selectedProject = values[8] as String?,
+            selectedArea = values[9] as String?,
+            selectedIteration = values[10] as String?,
+            availableTypes = values[11] as List<String>,
+            availableStates = values[12] as List<String>,
+            availableProjects = values[13] as List<String>,
+            availableAssignees = values[14] as List<String>,
+            availableTags = values[15] as List<String>,
+            availableAreas = values[16] as List<String>,
+            availableIterations = values[17] as List<String>,
+            activeFilterFields = values[18] as List<FilterFieldDefinition>,
+            availableFilterFields = values[19] as List<FilterFieldDefinition>,
+            selectedFieldFilters = values[20] as Map<String, FieldFilterValue>,
+            filterOptionsByField = values[21] as Map<String, FilterFieldValueOptions>,
+            isLoading = values[22] as Boolean,
+            isLoadingMore = values[23] as Boolean,
+            isSearchingServer = values[24] as Boolean,
+            isPullRefreshing = values[25] as Boolean,
+            hasMoreItems = values[26] as Boolean,
+            selectedWorkItem = values[27] as WorkItem?,
+            selectedWorkItemParent = values[28] as WorkItem?,
+            childWorkItems = values[29] as List<WorkItem>,
+            selectedWorkItemComments = values[30] as List<WorkItemComment>,
+            isLoadingComments = values[31] as Boolean,
+            availableFormFields = values[32] as List<FormFieldDefinition>,
+            pinnedFormFieldRefs = values[33] as List<String>,
+            formFieldOptionsByRef = values[34] as Map<String, List<String>>
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), WorkItemsUiState())
 
@@ -274,6 +296,8 @@ class WorkItemsViewModel(
 
     fun refreshWorkItems() = streamDelegate.refreshWorkItems()
 
+    fun refreshOnForegroundResume() = streamDelegate.refreshOnForegroundResume()
+
     fun loadMoreWorkItems() = streamDelegate.loadMoreWorkItems()
 
     fun disconnect() = streamDelegate.disconnect()
@@ -303,8 +327,6 @@ class WorkItemsViewModel(
         streamDelegate.onStateFilterSelected(trimmedState)
     }
 
-    fun setAssigneeFilter(assignee: String?) = filterDelegate.setAssigneeFilter(assignee)
-
     fun setAreaFilter(areaPath: String?) {
         val norm = if (areaPath.isNullOrBlank() || areaPath.equals("All", ignoreCase = true)) {
             null
@@ -322,6 +344,24 @@ class WorkItemsViewModel(
         }
         filterDelegate.setIterationFilter(norm)
     }
+
+    fun setFieldFilter(referenceName: String, value: FieldFilterValue?) =
+        filterDelegate.setFieldFilter(referenceName, value)
+
+    fun toggleActiveFilterField(referenceName: String) =
+        filterDelegate.toggleActiveFilterField(referenceName)
+
+    fun resetActiveFilterLayoutToDefault() =
+        filterDelegate.resetActiveFilterLayoutToDefault()
+
+    fun resetSecondaryFilterValues() =
+        filterDelegate.resetSecondaryFilterValues()
+
+    fun togglePinnedFormField(referenceName: String, project: String? = null) =
+        filterDelegate.togglePinnedFormField(referenceName, project)
+
+    fun clearPinnedFormFields(project: String? = null) =
+        filterDelegate.clearPinnedFormFields(project)
 
     fun getAreasForProject(project: String?): List<String> = filterDelegate.getAreasForProject(project)
 
@@ -373,6 +413,7 @@ class WorkItemsViewModel(
         tags: List<String>,
         areaPath: String? = null,
         iterationPath: String? = null,
+        extraFields: Map<String, String> = emptyMap(),
         onResult: (Result<WorkItem>) -> Unit = {}
     ) = crudDelegate.createWorkItem(
         project = project,
@@ -384,7 +425,8 @@ class WorkItemsViewModel(
         tags = tags,
         areaPath = areaPath,
         iterationPath = iterationPath,
-        resolveDefaultState = { proj, type -> getStatesForType(proj, type).firstOrNull() ?: "New" },
+        extraFields = extraFields,
+        resolveDefaultState = { proj, type -> getStatesForType(proj, type).firstOrNull().orEmpty() },
         onResult = onResult
     )
 

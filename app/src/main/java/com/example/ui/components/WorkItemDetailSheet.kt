@@ -83,6 +83,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.WorkItem
 import com.example.data.model.WorkItemComment
+import com.example.domain.WorkItemFormFieldPolicy
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
 import com.example.ui.theme.NeumorphicBg
 import com.example.ui.theme.NeumorphicTeal
 import com.example.ui.theme.NeumorphicTealLight
@@ -128,6 +130,11 @@ fun WorkItemDetailSheet(
     isLoadingComments: Boolean = false,
     onAddComment: (commentText: String, onResult: (Result<WorkItemComment>) -> Unit) -> Unit = { _, _ -> },
     onUpdateWorkItem: (WorkItem) -> Unit = {},
+    availableFormFields: List<FormFieldDefinition> = emptyList(),
+    pinnedFormFieldRefs: List<String> = emptyList(),
+    formFieldOptionsByRef: Map<String, List<String>> = emptyMap(),
+    onTogglePinnedFormField: (String) -> Unit = {},
+    onClearPinnedFormFields: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val detailScrollState = rememberScrollState()
@@ -170,6 +177,11 @@ fun WorkItemDetailSheet(
             isLoadingComments = isLoadingComments,
             onAddComment = onAddComment,
             onUpdateWorkItem = onUpdateWorkItem,
+            availableFormFields = availableFormFields,
+            pinnedFormFieldRefs = pinnedFormFieldRefs,
+            formFieldOptionsByRef = formFieldOptionsByRef,
+            onTogglePinnedFormField = onTogglePinnedFormField,
+            onClearPinnedFormFields = onClearPinnedFormFields,
             scrollState = detailScrollState,
             onExpandRequest = requestExpand,
             modifier = Modifier.fillMaxSize()
@@ -211,6 +223,11 @@ fun FigmaItemDetailView(
     isLoadingComments: Boolean = false,
     onAddComment: (commentText: String, onResult: (Result<WorkItemComment>) -> Unit) -> Unit = { _, _ -> },
     onUpdateWorkItem: (WorkItem) -> Unit = {},
+    availableFormFields: List<FormFieldDefinition> = emptyList(),
+    pinnedFormFieldRefs: List<String> = emptyList(),
+    formFieldOptionsByRef: Map<String, List<String>> = emptyMap(),
+    onTogglePinnedFormField: (String) -> Unit = {},
+    onClearPinnedFormFields: () -> Unit = {},
     scrollState: ScrollState = rememberScrollState(),
     onExpandRequest: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -235,31 +252,122 @@ fun FigmaItemDetailView(
     var currentDescription by remember(workItem.id) {
         mutableStateOf(workItem.description ?: "")
     }
+    var currentExtraFieldValues by remember(workItem.id) {
+        mutableStateOf(
+            WorkItemFormFieldPolicy.extractEditableValuesMap(workItem.priority, workItem.customFields)
+        )
+    }
+    var lastServerExtraFieldValues by remember(workItem.id) {
+        mutableStateOf(
+            WorkItemFormFieldPolicy.extractEditableValuesMap(workItem.priority, workItem.customFields)
+        )
+    }
+    var sessionItemExtraKeys by remember(workItem.id) {
+        mutableStateOf(
+            WorkItemFormFieldPolicy.extractEditableValuesMap(workItem.priority, workItem.customFields).keys
+        )
+    }
+
+    // Reconcile server updates and rollbacks without clobbering active typing in another field
+    LaunchedEffect(workItem.id, workItem.priority, workItem.customFields) {
+        val incoming = WorkItemFormFieldPolicy.extractEditableValuesMap(workItem.priority, workItem.customFields)
+        if (incoming.keys.isNotEmpty()) {
+            sessionItemExtraKeys = sessionItemExtraKeys + incoming.keys
+        }
+        if (incoming != lastServerExtraFieldValues) {
+            val incomingByLower = incoming.entries.associateBy({ it.key.lowercase() }, { it })
+            val lastByLower = lastServerExtraFieldValues.entries.associateBy({ it.key.lowercase() }, { it.value })
+            val currentByLower = currentExtraFieldValues.entries.associateBy({ it.key.lowercase() }, { it })
+            val merged = LinkedHashMap<String, String>()
+            val allLowers = incomingByLower.keys + currentByLower.keys + lastByLower.keys
+            for (lower in allLowers) {
+                val incomingEntry = incomingByLower[lower]
+                val currentEntry = currentByLower[lower]
+                val lastVal = lastByLower[lower]
+                val incomingVal = incomingEntry?.value
+                val currentVal = currentEntry?.value
+                val serverChangedThisKey = incomingVal != lastVal
+                val chosenKey = incomingEntry?.key ?: currentEntry?.key
+                val chosenVal = if (serverChangedThisKey) incomingVal else currentVal
+                if (chosenKey != null && chosenVal != null) {
+                    merged[chosenKey] = chosenVal
+                }
+            }
+            currentExtraFieldValues = merged
+            lastServerExtraFieldValues = incoming
+        }
+    }
+
+    val visibleFormFields = remember(availableFormFields, pinnedFormFieldRefs, currentExtraFieldValues, sessionItemExtraKeys) {
+        val visibilityProbeValues = LinkedHashMap<String, String>()
+        sessionItemExtraKeys.forEach { key -> visibilityProbeValues[key] = "_" }
+        currentExtraFieldValues.forEach { (key, value) ->
+            if (value.isNotBlank()) visibilityProbeValues[key] = value
+        }
+        WorkItemFormFieldPolicy.resolveVisibleFormFields(
+            availableFields = availableFormFields,
+            pinnedRefs = pinnedFormFieldRefs,
+            itemFieldValues = visibilityProbeValues,
+            includePopulatedItemFields = true
+        )
+    }
 
     val latestOnUpdateWorkItem by rememberUpdatedState(onUpdateWorkItem)
     val latestWorkItem by rememberUpdatedState(workItem)
+    val latestVisibleFormFields by rememberUpdatedState(visibleFormFields)
+
+    fun buildSafeExtraValuesForCommit(rawValues: Map<String, String>): Map<String, String> {
+        val defsByLower = latestVisibleFormFields.associateBy { it.definition.referenceName.lowercase() }
+        val baseValuesByLower = WorkItemFormFieldPolicy
+            .extractEditableValuesMap(latestWorkItem.priority, latestWorkItem.customFields)
+            .entries
+            .associateBy({ it.key.lowercase() }, { it })
+        val safeValues = LinkedHashMap<String, String>()
+        val seenLowers = HashSet<String>()
+        for ((ref, rawVal) in rawValues) {
+            val lower = ref.lowercase()
+            seenLowers.add(lower)
+            val def = defsByLower[lower]?.definition
+            if (def != null && WorkItemFormFieldPolicy.validateDraftValue(def, rawVal) != null) {
+                baseValuesByLower[lower]?.let { safeValues[it.key] = it.value }
+                continue
+            }
+            val trimmed = rawVal.trim()
+            if (trimmed.isEmpty()) continue
+            val sanitized = if (def != null) {
+                WorkItemFormFieldPolicy.sanitizeFormFieldValue(trimmed, def.kind)
+            } else {
+                trimmed
+            }
+            if (!sanitized.isNullOrEmpty()) {
+                safeValues[def?.referenceName ?: ref] = sanitized
+            }
+        }
+        return safeValues
+    }
 
     fun buildCurrentWorkItem(
         titleOverride: String = currentTitle,
         stateOverride: String = currentState,
         assigneeOverride: String = currentAssignee,
-        areaOverride: String = currentAreaPath,
-        iterationOverride: String = currentIterationPath,
+        areaOverride: String? = latestWorkItem.areaPath,
+        iterationOverride: String? = latestWorkItem.iterationPath,
         tagsOverride: List<String> = currentTags,
-        descriptionOverride: String = currentDescription
-    ): WorkItem {
-        return latestWorkItem.copy(
-            title = titleOverride.trim().ifBlank { latestWorkItem.title },
-            state = stateOverride,
-            assignedToName = assigneeOverride.takeUnless { it.equals("Unassigned", ignoreCase = true) },
-            areaPath = areaOverride,
-            iterationPath = iterationOverride,
-            tags = tagsOverride,
-            description = descriptionOverride
-        )
-    }
+        descriptionOverride: String = currentDescription,
+        extraFieldValuesOverride: Map<String, String> = currentExtraFieldValues
+    ): WorkItem = applyWorkItemDetailEdits(
+        base = latestWorkItem,
+        title = titleOverride,
+        state = stateOverride,
+        assignee = assigneeOverride,
+        areaPath = areaOverride,
+        iterationPath = iterationOverride,
+        tags = tagsOverride,
+        description = descriptionOverride,
+        extraFieldValues = buildSafeExtraValuesForCommit(extraFieldValuesOverride)
+    )
 
-    // Debounce rapid title & description edits so keystrokes never trigger synchronous full-list copies on every frame
+    // Debounce rapid title, description & text field edits so keystrokes never trigger synchronous full-list copies on every frame
     var pendingTextSyncVersion by remember(workItem.id) { mutableStateOf(0) }
     LaunchedEffect(pendingTextSyncVersion) {
         if (pendingTextSyncVersion > 0) {
@@ -268,7 +376,7 @@ fun FigmaItemDetailView(
         }
     }
 
-    // Flush any pending title or description edits immediately if the user closes or switches items
+    // Flush any pending text edits immediately if the user closes or switches items
     DisposableEffect(workItem.id) {
         onDispose {
             if (pendingTextSyncVersion > 0) {
@@ -282,17 +390,14 @@ fun FigmaItemDetailView(
     var assigneeMenuExpanded by remember(workItem.id) { mutableStateOf(false) }
     var showAddTagDialog by remember(workItem.id) { mutableStateOf(false) }
     var customTagInput by remember(workItem.id) { mutableStateOf("") }
+    var showCustomizeFieldsSheet by remember(workItem.id) { mutableStateOf(false) }
 
-    val stateOptions = remember(availableStates, currentState, workItem.workItemType) {
-        val cleanAvailable = availableStates.filterNot { it.equals("All", ignoreCase = true) }
-        val defaults = when {
-            workItem.workItemType.contains("هدف") -> listOf("اهداف", "در راه", "تکمیل")
-            workItem.workItemType.contains("کار") -> listOf("کارها", "امروز", "تکمیل", "منتفی")
-            else -> listOf("In Progress", "Active", "Done", "New")
-        }
-        ((if (cleanAvailable.isNotEmpty()) cleanAvailable else defaults) + currentState)
-            .filterNot { it.equals("All", ignoreCase = true) }
-            .distinct()
+    val stateOptions = remember(availableStates, currentState) {
+        val cleanAvailable = availableStates
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+        val cleanCurrent = currentState.trim().takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+        (cleanAvailable + listOfNotNull(cleanCurrent)).distinctBy { it.lowercase() }
     }
 
     val assigneeOptions = remember(availableAssignees, currentAssignee) {
@@ -451,6 +556,47 @@ fun FigmaItemDetailView(
                         }
                     )
 
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    WorkItemAdditionalFieldsSection(
+                        visibleFields = visibleFormFields,
+                        fieldValues = currentExtraFieldValues,
+                        fieldOptionsByRef = formFieldOptionsByRef,
+                        availablePeople = availableAssignees,
+                        fallbackRtlText = currentTitle.ifBlank { workItem.title },
+                        testTagPrefix = "detail",
+                        onValueChange = { field, newValue, isImmediateCommit ->
+                            val nextMap = LinkedHashMap<String, String>()
+                            currentExtraFieldValues.forEach { (k, v) ->
+                                if (!k.equals(field.referenceName, ignoreCase = true)) {
+                                    nextMap[k] = v
+                                }
+                            }
+                            if (!newValue.isNullOrEmpty()) {
+                                nextMap[field.referenceName] = newValue
+                            }
+                            currentExtraFieldValues = nextMap
+                            if (WorkItemFormFieldPolicy.validateDraftValue(field, newValue.orEmpty()) == null) {
+                                if (isImmediateCommit) {
+                                    onUpdateWorkItem(buildCurrentWorkItem(extraFieldValuesOverride = nextMap))
+                                } else {
+                                    pendingTextSyncVersion++
+                                }
+                            }
+                        },
+                        onTextFieldBlurCommit = { field ->
+                            val currentVal = currentExtraFieldValues.entries
+                                .firstOrNull { it.key.equals(field.referenceName, ignoreCase = true) }
+                                ?.value
+                                .orEmpty()
+                            if (WorkItemFormFieldPolicy.validateDraftValue(field, currentVal) == null) {
+                                onUpdateWorkItem(buildCurrentWorkItem(extraFieldValuesOverride = currentExtraFieldValues))
+                            }
+                        },
+                        onOpenCustomizeFields = { showCustomizeFieldsSheet = true },
+                        onExpandRequest = onExpandRequest
+                    )
+
                     DetailParentAndChildrenSection(
                         workItem = workItem,
                         allWorkItems = allWorkItems,
@@ -571,6 +717,24 @@ fun FigmaItemDetailView(
                     showAddTagDialog = false
                 },
                 onDismiss = { showAddTagDialog = false }
+            )
+        }
+
+        if (showCustomizeFieldsSheet) {
+            val fieldsWithValues = remember(currentExtraFieldValues) {
+                currentExtraFieldValues.entries
+                    .filter { it.value.isNotBlank() }
+                    .map { it.key }
+                    .toSet()
+            }
+            CustomizeFormFieldsBottomSheet(
+                projectName = workItem.teamProject,
+                availableFields = availableFormFields,
+                pinnedFieldRefs = pinnedFormFieldRefs,
+                fieldsWithValues = fieldsWithValues,
+                onToggleField = onTogglePinnedFormField,
+                onClearAllPinned = onClearPinnedFormFields,
+                onDismiss = { showCustomizeFieldsSheet = false }
             )
         }
 
@@ -1124,3 +1288,50 @@ private fun DetailTagsSection(
         }
     }
 }
+
+internal fun applyWorkItemDetailEdits(
+    base: WorkItem,
+    title: String,
+    state: String,
+    assignee: String,
+    areaPath: String?,
+    iterationPath: String?,
+    tags: List<String>,
+    description: String,
+    extraFieldValues: Map<String, String> = WorkItemFormFieldPolicy.extractEditableValuesMap(
+        base.priority,
+        base.customFields
+    )
+): WorkItem {
+    val normalizedBaseAssignee = base.assignedToName?.trim()?.takeUnless {
+        it.isEmpty() || it.equals("Unassigned", ignoreCase = true)
+    }
+    val normalizedNewAssignee = assignee.trim().takeUnless {
+        it.isEmpty() || it.equals("Unassigned", ignoreCase = true)
+    }
+    val assigneeChanged = !normalizedBaseAssignee.equals(normalizedNewAssignee, ignoreCase = true)
+    val resolvedDescription = if (description.isEmpty() && base.description == null) {
+        null
+    } else {
+        description
+    }
+    val (resolvedPriority, resolvedCustomFields) = WorkItemFormFieldPolicy.applyEditableValuesToItemFields(
+        existingCustomFields = base.customFields,
+        updatedEditableValues = extraFieldValues
+    )
+    return base.copy(
+        title = title.trim().ifBlank { base.title },
+        state = state,
+        assignedToName = normalizedNewAssignee,
+        assignedToEmail = if (assigneeChanged || normalizedNewAssignee == null) null else base.assignedToEmail,
+        assignedToId = if (assigneeChanged || normalizedNewAssignee == null) null else base.assignedToId,
+        assignedToAvatar = if (assigneeChanged || normalizedNewAssignee == null) null else base.assignedToAvatar,
+        areaPath = areaPath,
+        iterationPath = iterationPath,
+        tags = tags,
+        description = resolvedDescription,
+        priority = resolvedPriority,
+        customFields = resolvedCustomFields
+    )
+}
+

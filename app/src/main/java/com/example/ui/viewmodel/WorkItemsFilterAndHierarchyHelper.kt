@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import com.example.data.model.CachedProjectField
 import com.example.data.model.WorkItem
 
 /**
@@ -59,6 +60,16 @@ object WorkItemsFilterAndHierarchyHelper {
         project: String,
         map: Map<String, List<String>>
     ): List<String>? {
+        val scopedKey = projectScopedKey(org, project)
+        map.entries.firstOrNull { it.key.equals(scopedKey, ignoreCase = true) }?.value?.let { return it }
+        return map.entries.firstOrNull { it.key.equals(project, ignoreCase = true) }?.value
+    }
+
+    fun findProjectFields(
+        org: String?,
+        project: String,
+        map: Map<String, List<CachedProjectField>>
+    ): List<CachedProjectField>? {
         val scopedKey = projectScopedKey(org, project)
         map.entries.firstOrNull { it.key.equals(scopedKey, ignoreCase = true) }?.value?.let { return it }
         return map.entries.firstOrNull { it.key.equals(project, ignoreCase = true) }?.value

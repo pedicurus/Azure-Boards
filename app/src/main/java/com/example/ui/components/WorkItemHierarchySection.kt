@@ -106,16 +106,20 @@ internal fun DetailParentAndChildrenSection(
 
     var newChildTitleInput by remember(workItem.id) { mutableStateOf("") }
     var newChildSelectedType by remember(workItem.id, allowedChildTypes) {
-        mutableStateOf(allowedChildTypes.firstOrNull() ?: "کار")
+        mutableStateOf(allowedChildTypes.firstOrNull().orEmpty())
     }
     val newChildTypeStates = remember(newChildSelectedType, allowedChildTypes) {
-        getStatesForChildType(newChildSelectedType).ifEmpty {
-            if (newChildSelectedType.contains("کار")) listOf("کارها", "امروز", "تکمیل", "منتفی")
-            else listOf("To Do", "In Progress", "Done")
+        if (newChildSelectedType.isBlank()) {
+            emptyList()
+        } else {
+            getStatesForChildType(newChildSelectedType)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+                .distinctBy { it.lowercase() }
         }
     }
     var newChildSelectedState by remember(newChildSelectedType, newChildTypeStates) {
-        mutableStateOf(newChildTypeStates.firstOrNull() ?: "New")
+        mutableStateOf(newChildTypeStates.firstOrNull().orEmpty())
     }
 
     LaunchedEffect(allowedChildTypes) {
@@ -136,15 +140,20 @@ internal fun DetailParentAndChildrenSection(
 
     var newParentTitleInput by remember(workItem.id) { mutableStateOf("") }
     var newParentSelectedType by remember(workItem.id, allowedParentTypes) {
-        mutableStateOf(allowedParentTypes.firstOrNull() ?: "")
+        mutableStateOf(allowedParentTypes.firstOrNull().orEmpty())
     }
     val newParentTypeStates = remember(newParentSelectedType, allowedParentTypes) {
-        getStatesForParentType(newParentSelectedType).ifEmpty {
-            listOf("New", "In Progress", "Done")
+        if (newParentSelectedType.isBlank()) {
+            emptyList()
+        } else {
+            getStatesForParentType(newParentSelectedType)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
+                .distinctBy { it.lowercase() }
         }
     }
     var newParentSelectedState by remember(newParentSelectedType, newParentTypeStates) {
-        mutableStateOf(newParentTypeStates.firstOrNull() ?: "New")
+        mutableStateOf(newParentTypeStates.firstOrNull().orEmpty())
     }
 
     LaunchedEffect(allowedParentTypes, canHaveParent) {
@@ -327,7 +336,9 @@ internal fun DetailParentAndChildrenSection(
             if (selectedChildFilter == ChildFilterCategory.ALL) {
                 childWorkItems
             } else {
-                childWorkItems.filter { matchesChildFilter(it.state, selectedChildFilter) }
+                childWorkItems.filter {
+                    matchesChildFilter(it.state, selectedChildFilter, it.teamProject, it.workItemType)
+                }
             }
         }
 
@@ -453,8 +464,8 @@ internal fun DetailParentAndChildrenSection(
                         onClick = {
                             showAddChildOptionDialog = false
                             newChildTitleInput = ""
-                            newChildSelectedType = allowedChildTypes.firstOrNull() ?: "Task"
-                            showAddChildDialog = true
+                            newChildSelectedType = allowedChildTypes.firstOrNull().orEmpty()
+                            showAddChildDialog = newChildSelectedType.isNotBlank()
                         },
                         color = Color(0xFFF8FAFC),
                         shape = RoundedCornerShape(14.dp),

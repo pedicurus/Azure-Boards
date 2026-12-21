@@ -80,6 +80,11 @@ import com.example.data.model.AppNotificationItem
 import com.example.data.model.OrganizationAccount
 import com.example.data.model.WorkItem
 import com.example.data.model.WorkItemComment
+import com.example.domain.WorkItemFilterModels.FieldFilterValue
+import com.example.domain.WorkItemFilterModels.FilterFieldDefinition
+import com.example.domain.WorkItemFilterModels.FilterFieldValueOptions
+import com.example.domain.WorkItemFilterPolicy
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
 import com.example.ui.components.WorkItemCard
 import com.example.ui.components.WorkItemCreateSheet
 import com.example.ui.components.WorkItemDetailSheet
@@ -95,12 +100,10 @@ fun WorkItemsScreen(
     defaultProjectsByOrg: Map<String, String> = emptyMap(),
     workItems: List<WorkItem>,
     allWorkItems: List<WorkItem> = workItems,
-    totalCount: Int,
     searchQuery: String,
     selectedType: String?,
     selectedState: String?,
     selectedProject: String?,
-    selectedAssignee: String? = null,
     selectedArea: String? = null,
     selectedIteration: String? = null,
     availableTypes: List<String>,
@@ -111,6 +114,13 @@ fun WorkItemsScreen(
     availableTags: List<String> = emptyList(),
     availableAreas: List<String> = emptyList(),
     availableIterations: List<String> = emptyList(),
+    activeFilterFields: List<FilterFieldDefinition> = WorkItemFilterPolicy.DEFAULT_BUILT_IN_DEFINITIONS,
+    availableFilterFields: List<FilterFieldDefinition> = WorkItemFilterPolicy.CORE_BUILT_IN_DEFINITIONS,
+    selectedFieldFilters: Map<String, FieldFilterValue> = emptyMap(),
+    filterOptionsByField: Map<String, FilterFieldValueOptions> = emptyMap(),
+    availableFormFields: List<FormFieldDefinition> = emptyList(),
+    pinnedFormFieldRefs: List<String> = emptyList(),
+    formFieldOptionsByRef: Map<String, List<String>> = emptyMap(),
     getAreasForProject: (String?) -> List<String> = { availableAreas },
     getIterationsForProject: (String?) -> List<String> = { availableIterations },
     isLoading: Boolean,
@@ -140,8 +150,9 @@ fun WorkItemsScreen(
         tags: List<String>,
         areaPath: String?,
         iterationPath: String?,
+        extraFields: Map<String, String>,
         onResult: (Result<WorkItem>) -> Unit
-    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
     onAddChildWorkItem: (WorkItem, String, String, String) -> Unit = { _, _, _, _ -> },
     onAddExistingChildWorkItem: (WorkItem, Int, (Result<WorkItem>) -> Unit) -> Unit = { _, _, _ -> },
     onRemoveChildWorkItem: (WorkItem, Int) -> Unit = { _, _ -> },
@@ -153,9 +164,17 @@ fun WorkItemsScreen(
     onTypeSelect: (String?) -> Unit,
     onStateSelect: (String?) -> Unit,
     onProjectSelect: (String?) -> Unit,
-    onAssigneeSelect: (String?) -> Unit = {},
     onAreaSelect: (String?) -> Unit = {},
     onIterationSelect: (String?) -> Unit = {},
+    onFieldFilterChange: (String, FieldFilterValue?) -> Unit = { _, _ -> },
+    onToggleActiveFilterField: (String) -> Unit = {},
+    onResetFilterLayoutToDefault: () -> Unit = {},
+    onTogglePinnedFormField: (String) -> Unit = {},
+    onClearPinnedFormFields: () -> Unit = {},
+    onResetSecondaryFilters: () -> Unit = {
+        onAreaSelect(null)
+        onIterationSelect(null)
+    },
     onOrganizationSelect: (String) -> Unit = {},
     onDefaultOrganizationSelect: (String) -> Unit = {},
     onDefaultProjectSelect: (String) -> Unit = {},
@@ -254,9 +273,6 @@ fun WorkItemsScreen(
         Column(
             modifier = Modifier.fillMaxSize()
         ) {
-            if (errorMessage != null) {
-                BoardErrorBanner(message = errorMessage, onDismiss = onDismissError)
-            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -357,8 +373,6 @@ fun WorkItemsScreen(
             HomeFiltersAndCapsulesSection(
                 selectedProject = selectedProject,
                 availableProjects = availableProjects,
-                selectedAssignee = selectedAssignee,
-                availableAssignees = availableAssignees,
                 selectedArea = selectedArea,
                 availableAreas = availableAreas,
                 selectedIteration = selectedIteration,
@@ -367,10 +381,17 @@ fun WorkItemsScreen(
                 availableTypes = availableTypes,
                 selectedState = selectedState,
                 availableStates = availableStates,
+                activeFilterFields = activeFilterFields,
+                availableFilterFields = availableFilterFields,
+                selectedFieldFilters = selectedFieldFilters,
+                filterOptionsByField = filterOptionsByField,
                 onProjectSelect = onProjectSelect,
-                onAssigneeSelect = onAssigneeSelect,
                 onAreaSelect = onAreaSelect,
                 onIterationSelect = onIterationSelect,
+                onFieldFilterChange = onFieldFilterChange,
+                onToggleActiveFilterField = onToggleActiveFilterField,
+                onResetFilterLayoutToDefault = onResetFilterLayoutToDefault,
+                onResetSecondaryFilters = onResetSecondaryFilters,
                 onTypeSelect = onTypeSelect,
                 onStateSelect = onStateSelect
             )
@@ -645,7 +666,14 @@ fun WorkItemsScreen(
                 onCreateWorkItem = onCreateWorkItem,
                 onAddChildWorkItem = onAddChildWorkItem,
                 onUpdateWorkItem = onUpdateWorkItem,
-                onDismiss = { showCreateSheet = false }
+                onDismiss = { showCreateSheet = false },
+                isLoadingMetadata = isLoading,
+                onRetryLoadMetadata = onRefresh,
+                availableFormFields = availableFormFields,
+                pinnedFormFieldRefs = pinnedFormFieldRefs,
+                formFieldOptionsByRef = formFieldOptionsByRef,
+                onTogglePinnedFormField = onTogglePinnedFormField,
+                onClearPinnedFormFields = onClearPinnedFormFields
             )
         }
 
@@ -714,7 +742,12 @@ fun WorkItemsScreen(
                 onAddComment = { commentText, onResult ->
                     onAddComment(selectedWorkItem, commentText, onResult)
                 },
-                onUpdateWorkItem = onUpdateWorkItem
+                onUpdateWorkItem = onUpdateWorkItem,
+                availableFormFields = availableFormFields,
+                pinnedFormFieldRefs = pinnedFormFieldRefs,
+                formFieldOptionsByRef = formFieldOptionsByRef,
+                onTogglePinnedFormField = onTogglePinnedFormField,
+                onClearPinnedFormFields = onClearPinnedFormFields
             )
         }
 
@@ -729,7 +762,6 @@ fun WorkItemsScreen(
                 defaultProjectsByOrg = defaultProjectsByOrg,
                 defaultProject = defaultProject,
                 selectedProject = selectedProject,
-                totalCount = totalCount,
                 onDismiss = { showSettingsDialog = false },
                 onSwitchOrganization = { orgName ->
                     onOrganizationSelect(orgName)
@@ -749,22 +781,34 @@ fun WorkItemsScreen(
                 }
             )
         }
+        if (errorMessage != null) {
+            BoardErrorBanner(
+                message = errorMessage,
+                onDismiss = onDismissError,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+        }
     }
 }
 
 @Composable
-private fun BoardErrorBanner(message: String, onDismiss: () -> Unit) {
+private fun BoardErrorBanner(
+    message: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     Surface(
         color = Color(0xFFFDECEC),
         shape = RoundedCornerShape(10.dp),
-        modifier = Modifier
+        shadowElevation = 6.dp,
+        modifier = modifier
             .fillMaxWidth()
             .padding(start = 16.dp, end = 16.dp, top = 8.dp)
             .testTag("board_error_banner")
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp)
+            modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp)
         ) {
             Text(
                 text = message,
@@ -772,7 +816,7 @@ private fun BoardErrorBanner(message: String, onDismiss: () -> Unit) {
                 fontSize = 12.sp,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = onDismiss) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Dismiss",

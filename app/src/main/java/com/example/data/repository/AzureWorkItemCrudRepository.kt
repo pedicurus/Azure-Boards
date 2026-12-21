@@ -3,6 +3,10 @@ package com.example.data.repository
 import com.example.data.api.AzureDevOpsClient
 import com.example.data.model.JsonPatchOperation
 import com.example.data.model.WorkItem
+import com.example.domain.WorkItemFilterPolicy
+import com.example.domain.WorkItemFormFieldPolicy
+import com.example.domain.WorkItemFormFieldPolicy.FieldPatchValue
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -20,7 +24,8 @@ class AzureWorkItemCrudRepository {
         pat: String,
         previousItem: WorkItem?,
         updatedItem: WorkItem,
-        resolvedAssigneeIdentity: String? = null
+        resolvedAssigneeIdentity: String? = null,
+        fieldDefinitions: Map<String, FormFieldDefinition> = emptyMap()
     ): Result<WorkItem> = withContext(Dispatchers.IO) {
         val normalizedOrg = AzureAccountRepository.extractOrganization(organization)
         if (normalizedOrg.isBlank() || pat.isBlank()) {
@@ -59,7 +64,11 @@ class AzureWorkItemCrudRepository {
             val newAssignee = updatedItem.assignedToName?.trim()?.takeUnless {
                 it.isEmpty() || it.equals("Unassigned", ignoreCase = true)
             }
-            if (previousItem == null || prevAssignee != newAssignee) {
+            val assigneeIdentityChanged = !prevAssignee.equals(newAssignee, ignoreCase = true) ||
+                (newAssignee != null &&
+                    !resolvedAssigneeIdentity.isNullOrBlank() &&
+                    !resolvedAssigneeIdentity.equals(previousItem?.assignedToEmail, ignoreCase = true))
+            if (previousItem == null || assigneeIdentityChanged) {
                 val assigneeValue = if (newAssignee == null) {
                     ""
                 } else {
@@ -126,6 +135,60 @@ class AzureWorkItemCrudRepository {
                 )
             }
 
+            // 7. Additional editable fields (Priority & custom/extra fields)
+            val prevExtra = if (previousItem != null) {
+                WorkItemFormFieldPolicy.extractEditableValuesMap(previousItem.priority, previousItem.customFields)
+            } else {
+                emptyMap()
+            }
+            val nextExtra = WorkItemFormFieldPolicy.extractEditableValuesMap(updatedItem.priority, updatedItem.customFields)
+            val prevByLower = prevExtra.entries.associateBy({ it.key.lowercase() }, { it.key to it.value })
+            val nextByLower = nextExtra.entries.associateBy({ it.key.lowercase() }, { it.key to it.value })
+            val allExtraKeysLower = (prevByLower.keys + nextByLower.keys)
+            for (refLower in allExtraKeysLower) {
+                val prevVal = prevByLower[refLower]?.second
+                val nextEntry = nextByLower[refLower]
+                val nextVal = nextEntry?.second
+                if (previousItem != null && prevVal == nextVal) continue
+                val canonicalRef = nextEntry?.first ?: prevByLower[refLower]?.first ?: continue
+                val def = fieldDefinitions[refLower]
+                val kind = def?.kind ?: WorkItemFormFieldPolicy.resolveFormFieldKind(
+                    referenceName = canonicalRef,
+                    observedValues = listOfNotNull(nextVal, prevVal)
+                )
+                val isInteger = def?.isInteger ?: WorkItemFormFieldPolicy.isIntegerField(canonicalRef)
+                val patchVal = WorkItemFormFieldPolicy.toJsonPatchValue(
+                    referenceName = canonicalRef,
+                    kind = kind,
+                    isInteger = isInteger,
+                    rawValue = nextVal,
+                    resolveIdentity = { name -> AzureIdentityRegistry.resolveIdentityRecord(name)?.email }
+                ) ?: continue
+                val cleanRef = WorkItemFilterPolicy.sanitizeReferenceName(canonicalRef) ?: continue
+                when (patchVal) {
+                    is FieldPatchValue.Set -> {
+                        operations.add(
+                            JsonPatchOperation(
+                                op = "add",
+                                path = "/fields/$cleanRef",
+                                value = patchVal.value
+                            )
+                        )
+                    }
+                    FieldPatchValue.Remove -> {
+                        if (previousItem != null && prevVal != null) {
+                            operations.add(
+                                JsonPatchOperation(
+                                    op = "remove",
+                                    path = "/fields/$cleanRef",
+                                    value = null
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
             if (operations.isEmpty()) {
                 return@withContext Result.success(updatedItem)
             }
@@ -139,7 +202,7 @@ class AzureWorkItemCrudRepository {
             )
 
             if (response.isSuccessful) {
-                Result.success(updatedItem)
+                Result.success(parseAuthoritativePatchResponse(response.body(), updatedItem))
             } else {
                 if (newAssignee != null && resolvedAssigneeIdentity != null && resolvedAssigneeIdentity != newAssignee) {
                     val fallbackOps = operations.map { op ->
@@ -155,8 +218,13 @@ class AzureWorkItemCrudRepository {
                         patchBody = AzureDevOpsClient.createPatchRequestBody(fallbackOps)
                     )
                     if (retryResp.isSuccessful) {
-                        return@withContext Result.success(updatedItem)
+                        return@withContext Result.success(
+                            parseAuthoritativePatchResponse(retryResp.body(), updatedItem)
+                        )
                     }
+                    return@withContext Result.failure(
+                        Exception("Failed to update work item #${updatedItem.id} (${retryResp.code()}): ${retryResp.message()}")
+                    )
                 }
                 Result.failure(
                     Exception("Failed to update work item #${updatedItem.id} (${response.code()}): ${response.message()}")
@@ -165,6 +233,22 @@ class AzureWorkItemCrudRepository {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private fun parseAuthoritativePatchResponse(
+        raw: com.example.data.model.RawWorkItem?,
+        fallback: WorkItem
+    ): WorkItem {
+        if (raw == null || raw.fields.isEmpty()) return fallback
+        val parsed = AzureWorkItemParser.parseAndLinkRawWorkItems(listOf(raw)).firstOrNull()
+            ?: return fallback
+        // Azure DevOps PATCH responses omit expanded relations by default; preserve known hierarchy links.
+        return parsed.copy(
+            parentId = parsed.parentId ?: fallback.parentId,
+            childIds = if (parsed.childIds.isNotEmpty()) parsed.childIds else fallback.childIds,
+            boardOrder = parsed.boardOrder ?: fallback.boardOrder,
+            commentCount = parsed.commentCount ?: fallback.commentCount
+        )
     }
 
     /**
@@ -182,7 +266,9 @@ class AzureWorkItemCrudRepository {
         description: String? = null,
         tags: List<String> = emptyList(),
         areaPath: String? = null,
-        iterationPath: String? = null
+        iterationPath: String? = null,
+        extraFields: Map<String, String> = emptyMap(),
+        fieldDefinitions: Map<String, FormFieldDefinition> = emptyMap()
     ): Result<WorkItem> = withContext(Dispatchers.IO) {
         val normalizedOrg = AzureAccountRepository.extractOrganization(organization)
         if (normalizedOrg.isBlank() || pat.isBlank() || project.isBlank()) {
@@ -256,6 +342,33 @@ class AzureWorkItemCrudRepository {
                     )
                 )
             }
+            for ((rawRef, rawVal) in extraFields) {
+                if (rawVal.isBlank()) continue
+                val cleanRef = WorkItemFilterPolicy.sanitizeReferenceName(rawRef) ?: continue
+                if (!WorkItemFormFieldPolicy.isEditableFormField(cleanRef)) continue
+                val def = fieldDefinitions[cleanRef.lowercase()]
+                val kind = def?.kind ?: WorkItemFormFieldPolicy.resolveFormFieldKind(
+                    referenceName = cleanRef,
+                    observedValues = listOf(rawVal)
+                )
+                val isInteger = def?.isInteger ?: WorkItemFormFieldPolicy.isIntegerField(cleanRef)
+                val patchVal = WorkItemFormFieldPolicy.toJsonPatchValue(
+                    referenceName = cleanRef,
+                    kind = kind,
+                    isInteger = isInteger,
+                    rawValue = rawVal,
+                    resolveIdentity = { name -> AzureIdentityRegistry.resolveIdentityRecord(name)?.email }
+                )
+                if (patchVal is FieldPatchValue.Set) {
+                    createOps.add(
+                        JsonPatchOperation(
+                            op = "add",
+                            path = "/fields/$cleanRef",
+                            value = patchVal.value
+                        )
+                    )
+                }
+            }
 
             var response = service.createWorkItem(
                 organization = normalizedOrg,
@@ -294,8 +407,9 @@ class AzureWorkItemCrudRepository {
 
             val createdId = createdRaw.id
             var currentRawState = (createdRaw.fields["System.State"] as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: desiredState?.trim()?.takeIf { it.isNotEmpty() }
-                ?: "New"
+                ?: ""
 
             if (!desiredState.isNullOrBlank() &&
                 !desiredState.equals("All", ignoreCase = true) &&
@@ -318,13 +432,25 @@ class AzureWorkItemCrudRepository {
                     null
                 }
                 if (stateResp?.isSuccessful == true) {
-                    currentRawState = desiredState.trim()
+                    currentRawState = (stateResp.body()?.fields?.get("System.State") as? String)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: desiredState.trim()
                 }
             }
 
             val f = createdRaw.fields
             val boardOrder = (f["Microsoft.VSTS.Common.StackRank"] as? Number)?.toDouble()
                 ?: (f["Microsoft.VSTS.Common.BacklogPriority"] as? Number)?.toDouble()
+            val (fallbackPriority, fallbackCustomFields) = WorkItemFormFieldPolicy.applyEditableValuesToItemFields(
+                existingCustomFields = emptyMap(),
+                updatedEditableValues = extraFields
+            )
+            val serverPriority = (f[WorkItemFilterPolicy.FIELD_PRIORITY] as? Number)?.toInt()
+                ?: fallbackPriority
+            val serverCustomFields = WorkItemFilterPolicy.extractExtraFilterableFields(f).ifEmpty {
+                fallbackCustomFields
+            }
 
             Result.success(
                 WorkItem(
@@ -340,8 +466,10 @@ class AzureWorkItemCrudRepository {
                     description = cleanDesc.ifEmpty { null },
                     areaPath = (f["System.AreaPath"] as? String) ?: cleanAreaPath ?: project,
                     iterationPath = (f["System.IterationPath"] as? String) ?: cleanIterationPath ?: project,
+                    priority = serverPriority,
                     boardOrder = boardOrder,
-                    tags = cleanTags
+                    tags = cleanTags,
+                    customFields = serverCustomFields
                 )
             )
         } catch (e: Exception) {
@@ -404,8 +532,9 @@ class AzureWorkItemCrudRepository {
 
             val createdId = createdRaw.id
             var currentRawState = (createdRaw.fields["System.State"] as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: desiredState?.trim()?.takeIf { it.isNotEmpty() }
-                ?: "New"
+                ?: ""
 
             if (!desiredState.isNullOrBlank() && !currentRawState.equals(desiredState.trim(), ignoreCase = true)) {
                 val statePatchOps = listOf(
@@ -425,7 +554,10 @@ class AzureWorkItemCrudRepository {
                     null
                 }
                 if (stateResp?.isSuccessful == true) {
-                    currentRawState = desiredState.trim()
+                    currentRawState = (stateResp.body()?.fields?.get("System.State") as? String)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: desiredState.trim()
                 }
             }
 
@@ -713,8 +845,9 @@ class AzureWorkItemCrudRepository {
 
             val createdId = createdRaw.id
             var currentRawState = (createdRaw.fields["System.State"] as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: desiredState?.trim()?.takeIf { it.isNotEmpty() }
-                ?: "New"
+                ?: ""
 
             if (!desiredState.isNullOrBlank() && !currentRawState.equals(desiredState.trim(), ignoreCase = true)) {
                 val statePatchOps = listOf(
@@ -734,7 +867,10 @@ class AzureWorkItemCrudRepository {
                     null
                 }
                 if (stateResp?.isSuccessful == true) {
-                    currentRawState = desiredState.trim()
+                    currentRawState = (stateResp.body()?.fields?.get("System.State") as? String)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: desiredState.trim()
                 }
             }
 

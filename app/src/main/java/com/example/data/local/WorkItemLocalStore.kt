@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import android.content.Context
+import com.example.data.model.CachedFilterPreferences
 import com.example.data.model.CachedNotificationsState
 import com.example.data.model.CachedOrganizationMetadata
 import com.example.data.model.CachedOrganizationSnapshot
@@ -43,10 +44,12 @@ class WorkItemLocalStore(
     private val snapshotAdapter = moshi.adapter(CachedOrganizationSnapshot::class.java)
     private val metadataAdapter = moshi.adapter(CachedOrganizationMetadata::class.java)
     private val notificationsAdapter = moshi.adapter(CachedNotificationsState::class.java)
+    private val filterPreferencesAdapter = moshi.adapter(CachedFilterPreferences::class.java)
 
     private val inMemorySnapshots = ConcurrentHashMap<String, CachedOrganizationSnapshot>()
     private val inMemoryMetadata = ConcurrentHashMap<String, CachedOrganizationMetadata>()
     private val inMemoryNotifications = ConcurrentHashMap<String, CachedNotificationsState>()
+    private val inMemoryFilterPreferences = ConcurrentHashMap<String, CachedFilterPreferences>()
 
     private fun sanitizeOrgKey(organization: String): String {
         return organization.trim().lowercase().replace(Regex("[^a-z0-9._-]"), "_")
@@ -60,6 +63,9 @@ class WorkItemLocalStore(
 
     private fun notificationsFile(orgKey: String): File =
         File(cacheDir, "notifications_${orgKey}.json")
+
+    private fun filterPreferencesFile(orgKey: String): File =
+        File(cacheDir, "filters_${orgKey}.json")
 
     /**
      * Reads and decrypts [file]. A legacy plaintext file from an earlier app version is parsed
@@ -238,6 +244,43 @@ class WorkItemLocalStore(
     }
 
     /**
+     * Loads encrypted per-project filter layout preferences for [organization].
+     */
+    fun loadFilterPreferencesSync(organization: String): CachedFilterPreferences? {
+        val orgKey = sanitizeOrgKey(organization)
+        if (orgKey.isBlank()) return null
+        inMemoryFilterPreferences[orgKey]?.let { return it }
+
+        val file = filterPreferencesFile(orgKey)
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            val parsed = readCacheFile(file, filterPreferencesAdapter)
+            if (parsed != null) {
+                inMemoryFilterPreferences[orgKey] = parsed
+            }
+            parsed
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun loadFilterPreferences(organization: String): CachedFilterPreferences? =
+        withContext(Dispatchers.IO) {
+            loadFilterPreferencesSync(organization)
+        }
+
+    /**
+     * Encrypts and atomically persists per-project filter layout preferences for [organization].
+     */
+    suspend fun saveFilterPreferences(preferences: CachedFilterPreferences) = withContext(Dispatchers.IO) {
+        val orgKey = sanitizeOrgKey(preferences.organization)
+        if (orgKey.isBlank()) return@withContext
+        inMemoryFilterPreferences[orgKey] = preferences
+
+        writeCacheFile(filterPreferencesFile(orgKey), filterPreferencesAdapter, preferences)
+    }
+
+    /**
      * Snapshots hold every cached work item of an organization; keep only the one in use in
      * memory. Others are read back from disk if needed (the files stay the source of truth).
      */
@@ -252,10 +295,12 @@ class WorkItemLocalStore(
         inMemorySnapshots.remove(orgKey)
         inMemoryMetadata.remove(orgKey)
         inMemoryNotifications.remove(orgKey)
+        inMemoryFilterPreferences.remove(orgKey)
         synchronized(FILE_LOCK) {
             runCatching { snapshotFile(orgKey).delete() }
             runCatching { metadataFile(orgKey).delete() }
             runCatching { notificationsFile(orgKey).delete() }
+            runCatching { filterPreferencesFile(orgKey).delete() }
         }
     }
 
@@ -282,6 +327,7 @@ class WorkItemLocalStore(
         inMemorySnapshots.clear()
         inMemoryMetadata.clear()
         inMemoryNotifications.clear()
+        inMemoryFilterPreferences.clear()
         synchronized(FILE_LOCK) {
             runCatching {
                 cacheDir.listFiles()?.forEach { it.delete() }
@@ -293,7 +339,7 @@ class WorkItemLocalStore(
         /** Process-wide: several repositories each hold their own [WorkItemLocalStore] instance. */
         val FILE_LOCK = Any()
 
-        /** Matches `snapshot_<org>.json`, `metadata_<org>.tmp`, etc.; group 2 is the org key. */
-        val CACHE_FILE_NAME_REGEX = Regex("^(snapshot|metadata|notifications)_(.+)\\.(json|tmp)$")
+        /** Matches `snapshot_<org>.json`, `metadata_<org>.tmp`, `filters_<org>.json`, etc.; group 2 is the org key. */
+        val CACHE_FILE_NAME_REGEX = Regex("^(snapshot|metadata|notifications|filters)_(.+)\\.(json|tmp)$")
     }
 }

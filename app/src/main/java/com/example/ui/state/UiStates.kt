@@ -5,6 +5,12 @@ import com.example.data.model.AppNotificationItem
 import com.example.data.model.OrganizationAccount
 import com.example.data.model.WorkItem
 import com.example.data.model.WorkItemComment
+import com.example.domain.WorkItemFilterModels.FieldFilterValue
+import com.example.domain.WorkItemFilterModels.FilterFieldDefinition
+import com.example.domain.WorkItemFilterModels.FilterFieldValueOptions
+import com.example.domain.WorkItemFilterPolicy
+import com.example.domain.WorkItemFormFieldPolicy
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
 import com.example.ui.ConnectionStatus
 
 /**
@@ -40,12 +46,10 @@ data class WorkItemsUiState(
     val organization: String = "",
     val workItems: List<WorkItem> = emptyList(),
     val allWorkItems: List<WorkItem> = emptyList(),
-    val totalCount: Int = 0,
     val searchQuery: String = "",
     val selectedType: String? = null,
     val selectedState: String? = null,
     val selectedProject: String? = null,
-    val selectedAssignee: String? = null,
     val selectedArea: String? = null,
     val selectedIteration: String? = null,
     val availableTypes: List<String> = emptyList(),
@@ -55,6 +59,13 @@ data class WorkItemsUiState(
     val availableTags: List<String> = emptyList(),
     val availableAreas: List<String> = emptyList(),
     val availableIterations: List<String> = emptyList(),
+    val activeFilterFields: List<FilterFieldDefinition> = WorkItemFilterPolicy.DEFAULT_BUILT_IN_DEFINITIONS,
+    val availableFilterFields: List<FilterFieldDefinition> = WorkItemFilterPolicy.CORE_BUILT_IN_DEFINITIONS,
+    val selectedFieldFilters: Map<String, FieldFilterValue> = emptyMap(),
+    val filterOptionsByField: Map<String, FilterFieldValueOptions> = emptyMap(),
+    val availableFormFields: List<FormFieldDefinition> = WorkItemFormFieldPolicy.DEFAULT_EDITABLE_BUILT_IN_DEFINITIONS,
+    val pinnedFormFieldRefs: List<String> = emptyList(),
+    val formFieldOptionsByRef: Map<String, List<String>> = emptyMap(),
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val isSearchingServer: Boolean = false,

@@ -1,5 +1,7 @@
 package com.example.ui.viewmodel.delegates
 
+import android.os.SystemClock
+import com.example.data.model.CachedFilterPreferences
 import com.example.data.model.CachedNotificationsState
 import com.example.data.model.CachedOrganizationMetadata
 import com.example.data.model.CachedOrganizationSnapshot
@@ -7,6 +9,7 @@ import com.example.data.model.OrganizationAccount
 import com.example.data.model.WorkItem
 import com.example.data.repository.AzureDevOpsRepository
 import com.example.di.SessionManager
+import com.example.domain.WorkItemSyncPolicy
 import com.example.ui.ConnectionStatus
 import com.example.ui.viewmodel.delegates.WorkItemFilterDelegate.Companion.PROPOSED_INITIAL_BATCH_SIZE
 import com.example.ui.viewmodel.delegates.WorkItemFilterDelegate.Companion.PROPOSED_PAGE_STEP
@@ -42,7 +45,9 @@ class WorkItemStreamDelegate(
     private val filterDelegate: WorkItemFilterDelegate,
     private val processDelegate: WorkItemProcessDelegate,
     private val crudDelegate: WorkItemCrudDelegate,
-    private val hierarchyDelegate: WorkItemHierarchyDelegate
+    private val hierarchyDelegate: WorkItemHierarchyDelegate,
+    private val elapsedRealtimeProvider: () -> Long = { SystemClock.elapsedRealtime() },
+    private val resumeSyncCooldownMs: Long = WorkItemSyncPolicy.DEFAULT_RESUME_SYNC_COOLDOWN_MS
 ) {
 
     companion object {
@@ -73,7 +78,10 @@ class WorkItemStreamDelegate(
 
     private var backgroundStreamJob: Job? = null
     private var activeConnectJob: Job? = null
+    private var quietResumeSyncJob: Job? = null
     private var snapshotPersistJob: Job? = null
+    @Volatile
+    private var lastBoardSyncElapsedMs: Long = 0L
 
     fun setLoading(loading: Boolean) {
         _isLoading.value = loading
@@ -239,7 +247,8 @@ class WorkItemStreamDelegate(
         val organization: String,
         val metadata: CachedOrganizationMetadata?,
         val notifications: CachedNotificationsState,
-        val snapshot: CachedOrganizationSnapshot?
+        val snapshot: CachedOrganizationSnapshot?,
+        val filterPreferences: CachedFilterPreferences?
     )
 
     /**
@@ -255,7 +264,8 @@ class WorkItemStreamDelegate(
                 organization = normOrg,
                 metadata = repository.getCachedOrganizationMetadataSync(normOrg),
                 notifications = repository.getCachedNotificationsStateSync(normOrg),
-                snapshot = repository.getCachedOrganizationSnapshotSync(normOrg)
+                snapshot = repository.getCachedOrganizationSnapshotSync(normOrg),
+                filterPreferences = repository.loadFilterPreferencesSync(normOrg)
             )
         }
         return applyOrganizationCache(loaded)
@@ -278,8 +288,14 @@ class WorkItemStreamDelegate(
                 categoryMap = processDelegate.projectCategoryMap.value + cachedMeta.categoryMapByProject,
                 backlogLevelsMap = processDelegate.projectBacklogLevelsMap.value + cachedMeta.backlogLevelsByProject,
                 areasMap = processDelegate.projectAreasMap.value + cachedMeta.areasByProject,
-                iterationsMap = processDelegate.projectIterationsMap.value + cachedMeta.iterationsByProject
+                iterationsMap = processDelegate.projectIterationsMap.value + cachedMeta.iterationsByProject,
+                fieldsMap = processDelegate.projectFieldsMap.value + cachedMeta.fieldsByProject
             )
+        }
+
+        loaded.filterPreferences?.let { prefs ->
+            filterDelegate.restoreFilterPreferencesForOrg(normOrg, prefs.activeFiltersByProject)
+            filterDelegate.restoreFormFieldPreferencesForOrg(normOrg, prefs.activeFormFieldsByProject)
         }
 
         sessionManager.updateNotificationsState(loaded.notifications)
@@ -420,6 +436,8 @@ class WorkItemStreamDelegate(
 
         backgroundStreamJob?.cancel()
         activeConnectJob?.cancel()
+        quietResumeSyncJob?.cancel()
+        lastBoardSyncElapsedMs = elapsedRealtimeProvider()
 
         activeConnectJob = scope.launch {
             sessionManager.updateErrorMessage(null)
@@ -538,6 +556,7 @@ class WorkItemStreamDelegate(
 
                         setLoading(false)
                         sessionManager.updateConnectionStatus(ConnectionStatus.Connected(normalizedOrg))
+                        lastBoardSyncElapsedMs = elapsedRealtimeProvider()
 
                         if (repository.hasUnloadedServerItems(normalizedOrg)) {
                             startIterativeBackgroundStream(normalizedOrg, cleanPat)
@@ -614,6 +633,7 @@ class WorkItemStreamDelegate(
                     }
 
                     setLoading(false)
+                    lastBoardSyncElapsedMs = elapsedRealtimeProvider()
                     if (repository.hasUnloadedServerItems(normalizedOrg)) {
                         startIterativeBackgroundStream(normalizedOrg, cleanPat)
                     } else {
@@ -714,6 +734,8 @@ class WorkItemStreamDelegate(
 
         backgroundStreamJob?.cancel()
         activeConnectJob?.cancel()
+        quietResumeSyncJob?.cancel()
+        lastBoardSyncElapsedMs = 0L
         setBackgroundSyncing(false)
         setSyncProgress(null)
         setSyncStatusText(null)
@@ -745,13 +767,8 @@ class WorkItemStreamDelegate(
             val restored = restoreOrganizationFromLocalCache(account.organization)
             setLoading(restored == null || restored.workItems.isEmpty())
 
-            val dirtyList = crudDelegate.getPendingDirtyItems().values.toList()
+            crudDelegate.flushPendingDirtyItems()
             crudDelegate.clearAll()
-            coroutineScope {
-                dirtyList.map { dirtyItem ->
-                    async { crudDelegate.syncWorkItemToServer(dirtyItem) }
-                }.awaitAll()
-            }
 
             connect(account.organization, account.pat, rememberCredentials = account.isRemembered)
         }
@@ -778,6 +795,7 @@ class WorkItemStreamDelegate(
 
         backgroundStreamJob?.cancel()
         activeConnectJob?.cancel()
+        quietResumeSyncJob?.cancel()
 
         activeConnectJob = scope.launch {
             val (workItemsResult, fetchedProjs) = coroutineScope {
@@ -869,6 +887,7 @@ class WorkItemStreamDelegate(
                         }
                     }
 
+                    lastBoardSyncElapsedMs = elapsedRealtimeProvider()
                     if (repository.hasUnloadedServerItems(normalizedOrg)) {
                         startIterativeBackgroundStream(normalizedOrg, cleanPat)
                     } else {
@@ -896,6 +915,8 @@ class WorkItemStreamDelegate(
         val normalizedOrg = repository.extractOrganization(org)
         backgroundStreamJob?.cancel()
         activeConnectJob?.cancel()
+        quietResumeSyncJob?.cancel()
+        lastBoardSyncElapsedMs = elapsedRealtimeProvider()
 
         activeConnectJob = scope.launch {
             val itemsBelongToTargetOrg = workItemsOrg.value.equals(normalizedOrg, ignoreCase = true)
@@ -910,13 +931,8 @@ class WorkItemStreamDelegate(
             }
             sessionManager.updateErrorMessage(null)
 
-            val dirtyList = crudDelegate.getPendingDirtyItems().values.toList()
+            crudDelegate.flushPendingDirtyItems()
             crudDelegate.clearAll()
-            coroutineScope {
-                dirtyList.map { dirtyItem ->
-                    async { crudDelegate.syncWorkItemToServer(dirtyItem) }
-                }.awaitAll()
-            }
 
             if (hasExisting) {
                 val (deltaRes, fetchedProjs) = coroutineScope {
@@ -981,6 +997,7 @@ class WorkItemStreamDelegate(
                         setLoading(false)
                         setPullRefreshing(false)
                         sessionManager.updateConnectionStatus(ConnectionStatus.Connected(normalizedOrg))
+                        lastBoardSyncElapsedMs = elapsedRealtimeProvider()
 
                         if (repository.hasUnloadedServerItems(normalizedOrg)) {
                             startIterativeBackgroundStream(normalizedOrg, pat)
@@ -1059,6 +1076,7 @@ class WorkItemStreamDelegate(
 
                     setLoading(false)
                     setPullRefreshing(false)
+                    lastBoardSyncElapsedMs = elapsedRealtimeProvider()
                     if (repository.hasUnloadedServerItems(normalizedOrg)) {
                         startIterativeBackgroundStream(normalizedOrg, pat)
                     } else {
@@ -1080,21 +1098,114 @@ class WorkItemStreamDelegate(
         }
     }
 
+    /**
+     * Quietly checks Azure DevOps for work item updates when the user returns to the app,
+     * throttled by [resumeSyncCooldownMs]. Runs without pull-to-refresh spinners or intrusive
+     * error banners, and preserves any in-flight local edits.
+     */
+    fun refreshOnForegroundResume() {
+        val status = sessionManager.connectionStatus.value as? ConnectionStatus.Connected ?: return
+        val normalizedOrg = repository.extractOrganization(status.organization)
+        if (normalizedOrg.isBlank()) return
+        if (!workItemsOrg.value.equals(normalizedOrg, ignoreCase = true) || allWorkItems.value.isEmpty()) return
+        if (repository.isReauthRequired(normalizedOrg)) return
+        if (activeConnectJob?.isActive == true || quietResumeSyncJob?.isActive == true) return
+
+        val pat = knownPatFor(normalizedOrg)
+            ?: sessionManager.getActiveAccount()?.takeIf {
+                it.organization.equals(normalizedOrg, ignoreCase = true)
+            }?.pat?.trim()
+            ?: repository.getConfiguredPat().trim()
+        if (pat.isBlank()) return
+
+        val nowElapsedMs = elapsedRealtimeProvider()
+        if (!WorkItemSyncPolicy.shouldRunResumeSync(lastBoardSyncElapsedMs, nowElapsedMs, resumeSyncCooldownMs)) {
+            return
+        }
+        lastBoardSyncElapsedMs = nowElapsedMs
+
+        quietResumeSyncJob = scope.launch {
+            val deltaResult = repository.syncDeltaAndQueueRemaining(
+                organization = normalizedOrg,
+                pat = pat,
+                cachedItems = allWorkItems.value
+            )
+            deltaResult.onSuccess { delta ->
+                val stillOnSameOrg = (sessionManager.connectionStatus.value as? ConnectionStatus.Connected)
+                    ?.organization?.equals(normalizedOrg, ignoreCase = true) == true
+                if (!stillOnSameOrg) return@onSuccess
+
+                var changed = false
+                if (delta.deletedItemIds.isNotEmpty()) {
+                    delta.deletedItemIds.forEach { crudDelegate.clearPendingDirty(it) }
+                    val beforeSize = allWorkItems.value.size
+                    allWorkItems.value = allWorkItems.value.filterNot { it.id in delta.deletedItemIds }
+                    changed = allWorkItems.value.size != beforeSize
+                }
+                if (delta.updatedOrNewItems.isNotEmpty()) {
+                    val beforeItems = allWorkItems.value
+                    mergeHydratedWorkItemsSuspend(delta.updatedOrNewItems)
+                    if (allWorkItems.value != beforeItems) {
+                        changed = true
+                    }
+                }
+                filterDelegate.proposedDisplayLimit.value =
+                    maxOf(filterDelegate.proposedDisplayLimit.value, allWorkItems.value.size)
+                filterDelegate.hasMoreServerItems.value = repository.hasUnloadedServerItems(normalizedOrg)
+                if (changed) {
+                    persistCurrentItemsInBackground(normalizedOrg)
+                }
+                lastBoardSyncElapsedMs = elapsedRealtimeProvider()
+                if (repository.hasUnloadedServerItems(normalizedOrg) && backgroundStreamJob?.isActive != true) {
+                    startIterativeBackgroundStream(normalizedOrg, pat)
+                }
+            }
+            // Quiet resume intentionally ignores transient failures so background reconnect
+            // glitches never interrupt the user with an error banner.
+        }
+    }
+
     suspend fun mergeHydratedWorkItemsSuspend(newItems: List<WorkItem>) {
         if (newItems.isEmpty()) return
         val current = allWorkItems.value
         val pendingDirty = crudDelegate.getPendingDirtyItems()
         val map = current.associateBy { it.id }.toMutableMap()
+        var anyAccepted = false
         for (item in newItems) {
+            val isDirty = pendingDirty.containsKey(item.id)
+            val syncedBaseline = crudDelegate.getPreviousSyncedItem(item.id)
+            val existing = map[item.id]
+            val staleAgainstSynced = syncedBaseline != null && WorkItemSyncPolicy.isIncomingSnapshotStale(
+                existingRev = syncedBaseline.rev,
+                existingChangedDate = syncedBaseline.changedDate,
+                incomingRev = item.rev,
+                incomingChangedDate = item.changedDate
+            )
+            // Also guard against the current board item when no local edit is pending, because
+            // pull-to-refresh clears the synced baseline map while retaining existing items.
+            val staleAgainstCurrent = !isDirty && existing != null && WorkItemSyncPolicy.isIncomingSnapshotStale(
+                existingRev = existing.rev,
+                existingChangedDate = existing.changedDate,
+                incomingRev = item.rev,
+                incomingChangedDate = item.changedDate
+            )
+            if (staleAgainstSynced || staleAgainstCurrent) {
+                continue
+            }
+
+            anyAccepted = true
             crudDelegate.recordServerSyncedItem(item)
-            if (!pendingDirty.containsKey(item.id)) {
-                map[item.id] = item
+            map[item.id] = if (isDirty) {
+                crudDelegate.mergeHydratedItemWithPendingEdit(item)
+            } else {
+                item
             }
         }
+        if (!anyAccepted) return
         allWorkItems.value = map.values.toList()
         hierarchyDelegate.selectedWorkItem.value?.let { currentSelected ->
-            if (map.containsKey(currentSelected.id) && !pendingDirty.containsKey(currentSelected.id)) {
-                hierarchyDelegate.setSelectedWorkItem(map[currentSelected.id])
+            map[currentSelected.id]?.let { updatedSelected ->
+                hierarchyDelegate.syncSelectedIfMatches(updatedSelected)
             }
         }
     }
@@ -1210,6 +1321,8 @@ class WorkItemStreamDelegate(
     fun disconnect() {
         backgroundStreamJob?.cancel()
         activeConnectJob?.cancel()
+        quietResumeSyncJob?.cancel()
+        lastBoardSyncElapsedMs = 0L
         reset()
         repository.clearCredentials()
         sessionManager.updateOrganizations(emptyList())

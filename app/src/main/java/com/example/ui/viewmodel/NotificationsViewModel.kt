@@ -219,26 +219,8 @@ class NotificationsViewModel(
             createdDate = notification.createdDateIso,
             changedDate = notification.createdDateIso
         )
+        // Selection delegates single-request direct-ID hydration to WorkItemHierarchyDelegate.
         sessionManager.onSelectWorkItemRequested?.invoke(fallbackItem)
-
-        val pat = acc?.pat ?: repository.getConfiguredPat()
-        if (org.isNotBlank() && pat.isNotBlank()) {
-            viewModelScope.launch {
-                val searchRes = repository.searchWorkItemsOnServer(
-                    organization = org,
-                    pat = pat,
-                    query = notification.workItemId.toString(),
-                    project = notification.teamProject,
-                    alreadyLoadedIds = emptySet()
-                )
-                searchRes.onSuccess { fetched ->
-                    val hydrated = fetched.firstOrNull { it.id == notification.workItemId }
-                    if (hydrated != null) {
-                        sessionManager.onMergeHydratedWorkItemsRequested?.invoke(listOf(hydrated))
-                    }
-                }
-            }
-        }
     }
 
     /**

@@ -3,16 +3,27 @@ package com.example.ui.viewmodel.delegates
 import com.example.data.model.WorkItem
 import com.example.data.repository.AzureDevOpsRepository
 import com.example.di.SessionManager
+import com.example.domain.WorkItemFilterModels.FieldFilterValue
+import com.example.domain.WorkItemFilterModels.FilterFieldDefinition
+import com.example.domain.WorkItemFilterModels.FilterFieldKind
+import com.example.domain.WorkItemFilterModels.FilterFieldValueOptions
+import com.example.domain.WorkItemFilterModels.RawFieldMetadata
+import com.example.domain.WorkItemFilterPolicy
+import com.example.domain.WorkItemFormFieldPolicy
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldDefinition
+import com.example.domain.WorkItemFormFieldPolicy.FormFieldKind
 import com.example.ui.ConnectionStatus
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.expandAndSortHierarchyPaths
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findBacklogLevels
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findCategoryMap
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findProcessHierarchy
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findProjectAreas
+import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findProjectFields
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.findProjectIterations
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.insertBoundedTopK
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.matchesClassificationHierarchyFast
 import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.normalizeClassificationPath
+import com.example.ui.viewmodel.WorkItemsFilterAndHierarchyHelper.projectScopedKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -71,14 +82,21 @@ class WorkItemFilterDelegate(
     private val _stateFilter = MutableStateFlow<String?>(null)
     val stateFilter: StateFlow<String?> = _stateFilter.asStateFlow()
 
-    private val _assigneeFilter = MutableStateFlow<String?>(null)
-    val assigneeFilter: StateFlow<String?> = _assigneeFilter.asStateFlow()
-
     private val _areaFilter = MutableStateFlow<String?>(null)
     val areaFilter: StateFlow<String?> = _areaFilter.asStateFlow()
 
     private val _iterationFilter = MutableStateFlow<String?>(null)
     val iterationFilter: StateFlow<String?> = _iterationFilter.asStateFlow()
+
+    /** Canonical field referenceName -> typed active filter criteria (People, Picklists, Tags, Yes/No, Number, Date). */
+    private val _fieldFilters = MutableStateFlow<Map<String, FieldFilterValue>>(emptyMap())
+    val fieldFilters: StateFlow<Map<String, FieldFilterValue>> = _fieldFilters.asStateFlow()
+
+    /** Scoped key ("org|project") -> user-customized ordered list of active filter reference names. */
+    private val _customActiveFiltersByScopedProject = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    /** Scoped key ("org|project") -> user-pinned ordered list of extra form field reference names. */
+    private val _pinnedFormFieldsByScopedProject = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    private val loadedFilterPrefsOrgs: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     var userManuallySelectedProject: Boolean = false
     var userManuallySelectedType: Boolean = false
@@ -285,12 +303,10 @@ class WorkItemFilterDelegate(
         val typeStates = if (!fromApi.isNullOrEmpty()) {
             fromApi
         } else {
-            val fromItems = typeSnap.projectAndTypeItems.map { it.state }.distinct()
-            if (fromItems.isNotEmpty()) {
-                fromItems
-            } else {
-                repository.getStandardProcessStates(type)
-            }
+            typeSnap.projectAndTypeItems
+                .map { it.state.trim() }
+                .filter { it.isNotEmpty() }
+                .distinctBy { it.lowercase() }
         }
         if (typeStates.isEmpty()) {
             emptyList()
@@ -377,6 +393,217 @@ class WorkItemFilterDelegate(
         .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val availableFilterFields: StateFlow<List<FilterFieldDefinition>> = combine(
+        projectScopedSnapshotFlow,
+        processDelegate.projectFieldsMap,
+        _customActiveFiltersByScopedProject
+    ) { projSnap, fieldsMap, customLayouts ->
+        val project = projSnap.effectiveProject
+        if (project.isNullOrBlank()) {
+            return@combine WorkItemFilterPolicy.CORE_BUILT_IN_DEFINITIONS
+        }
+        val scopedKey = projectScopedKey(projSnap.activeOrg, project)
+        val projectMetadata = findProjectFields(projSnap.activeOrg, project, fieldsMap).orEmpty().map {
+            RawFieldMetadata(
+                referenceName = it.referenceName,
+                displayName = it.displayName,
+                fieldType = it.fieldType,
+                isIdentity = it.isIdentity,
+                isPicklist = it.isPicklist,
+                picklistId = it.picklistId,
+                isReadOnly = it.isReadOnly
+            )
+        }
+        val observedRefs = LinkedHashSet<String>()
+        val observedValuesByRefLower = LinkedHashMap<String, MutableSet<String>>()
+        for (item in projSnap.projectItems) {
+            for ((ref, rawVal) in item.customFields) {
+                observedRefs.add(ref)
+                val cleanVal = rawVal.trim()
+                if (cleanVal.isNotEmpty()) {
+                    val bucket = observedValuesByRefLower.getOrPut(ref.trim().lowercase()) { LinkedHashSet() }
+                    if (bucket.size < 25) {
+                        bucket.add(cleanVal)
+                    }
+                }
+            }
+        }
+        val savedForProject = customLayouts[scopedKey].orEmpty()
+        WorkItemFilterPolicy.buildAvailableFilterFields(
+            projectFieldMetadata = projectMetadata,
+            observedCustomFieldRefs = observedRefs,
+            savedActiveFilterRefs = savedForProject,
+            observedValuesByRefLower = observedValuesByRefLower
+        )
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), WorkItemFilterPolicy.CORE_BUILT_IN_DEFINITIONS)
+
+    val activeFilterFields: StateFlow<List<FilterFieldDefinition>> = combine(
+        projectScopedSnapshotFlow,
+        availableFilterFields,
+        _customActiveFiltersByScopedProject
+    ) { projSnap, available, customLayouts ->
+        val project = projSnap.effectiveProject
+        val savedRefs = if (project.isNullOrBlank()) {
+            null
+        } else {
+            val scopedKey = projectScopedKey(projSnap.activeOrg, project)
+            if (customLayouts.containsKey(scopedKey)) customLayouts[scopedKey] else null
+        }
+        WorkItemFilterPolicy.resolveActiveFilterFields(
+            availableFields = available,
+            savedRefs = savedRefs
+        )
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), WorkItemFilterPolicy.DEFAULT_BUILT_IN_DEFINITIONS)
+
+    val filterOptionsByField: StateFlow<Map<String, FilterFieldValueOptions>> = combine(
+        projectScopedSnapshotFlow,
+        activeFilterFields
+    ) { projSnap, activeFields ->
+        val result = LinkedHashMap<String, FilterFieldValueOptions>()
+        val allKnownAssignees = projSnap.allItems
+            .asSequence()
+            .filter { !it.isUnassigned }
+            .mapNotNull { it.assignedToName?.trim()?.takeIf { n -> n.isNotEmpty() } }
+            .toList()
+        for (field in activeFields) {
+            val needsOptions = field.kind == FilterFieldKind.IDENTITY ||
+                field.kind == FilterFieldKind.TAGS ||
+                field.kind == FilterFieldKind.PICKLIST
+            if (!needsOptions) continue
+            val isAssignedTo = field.referenceName.equals(WorkItemFilterPolicy.FIELD_ASSIGNED_TO, ignoreCase = true)
+            result[field.referenceName] = WorkItemFilterPolicy.collectFieldValueOptions(
+                referenceName = field.referenceName,
+                items = projSnap.projectItems,
+                assigneeProvider = { it.assignedToName },
+                isUnassignedProvider = { it.isUnassigned },
+                tagsProvider = { it.tags },
+                priorityProvider = { it.priority },
+                customFieldProvider = { item, refLower -> item.customFieldsByLowerKey[refLower] },
+                extraKnownValues = if (isAssignedTo) allKnownAssignees else emptyList()
+            )
+        }
+        result
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val availableFormFields: StateFlow<List<FormFieldDefinition>> = combine(
+        projectScopedSnapshotFlow,
+        processDelegate.projectFieldsMap,
+        _pinnedFormFieldsByScopedProject
+    ) { projSnap, fieldsMap, pinnedLayouts ->
+        val project = projSnap.effectiveProject
+        if (project.isNullOrBlank()) {
+            return@combine WorkItemFormFieldPolicy.DEFAULT_EDITABLE_BUILT_IN_DEFINITIONS
+        }
+        val scopedKey = projectScopedKey(projSnap.activeOrg, project)
+        val projectMetadata = findProjectFields(projSnap.activeOrg, project, fieldsMap).orEmpty().map {
+            RawFieldMetadata(
+                referenceName = it.referenceName,
+                displayName = it.displayName,
+                fieldType = it.fieldType,
+                isIdentity = it.isIdentity,
+                isPicklist = it.isPicklist,
+                picklistId = it.picklistId,
+                isReadOnly = it.isReadOnly
+            )
+        }
+        val observedRefs = LinkedHashSet<String>()
+        val observedValuesByRefLower = LinkedHashMap<String, MutableSet<String>>()
+        for (item in projSnap.projectItems) {
+            if (item.priority != null) {
+                observedRefs.add(WorkItemFilterPolicy.FIELD_PRIORITY)
+                observedValuesByRefLower
+                    .getOrPut(WorkItemFilterPolicy.FIELD_PRIORITY.lowercase()) { LinkedHashSet() }
+                    .add(item.priority.toString())
+            }
+            for ((ref, rawVal) in item.customFields) {
+                observedRefs.add(ref)
+                val cleanVal = rawVal.trim()
+                if (cleanVal.isNotEmpty()) {
+                    val bucket = observedValuesByRefLower.getOrPut(ref.trim().lowercase()) { LinkedHashSet() }
+                    if (bucket.size < 25) {
+                        bucket.add(cleanVal)
+                    }
+                }
+            }
+        }
+        val pinnedForProject = pinnedLayouts[scopedKey].orEmpty()
+        WorkItemFormFieldPolicy.buildAvailableFormFields(
+            projectFieldMetadata = projectMetadata,
+            observedCustomFieldRefs = observedRefs,
+            savedPinnedRefs = pinnedForProject,
+            observedValuesByRefLower = observedValuesByRefLower
+        )
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), WorkItemFormFieldPolicy.DEFAULT_EDITABLE_BUILT_IN_DEFINITIONS)
+
+    val pinnedFormFieldRefs: StateFlow<List<String>> = combine(
+        projectScopedSnapshotFlow,
+        _pinnedFormFieldsByScopedProject
+    ) { projSnap, pinnedLayouts ->
+        val project = projSnap.effectiveProject
+        if (project.isNullOrBlank()) {
+            emptyList()
+        } else {
+            val scopedKey = projectScopedKey(projSnap.activeOrg, project)
+            pinnedLayouts[scopedKey].orEmpty()
+        }
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val formFieldOptionsByRef: StateFlow<Map<String, List<String>>> = combine(
+        projectScopedSnapshotFlow,
+        availableFormFields
+    ) { projSnap, availableFields ->
+        val result = LinkedHashMap<String, List<String>>()
+        val allKnownAssignees = projSnap.allItems
+            .asSequence()
+            .filter { !it.isUnassigned }
+            .mapNotNull { it.assignedToName?.trim()?.takeIf { n -> n.isNotEmpty() } }
+            .distinctBy { it.lowercase() }
+            .toList()
+        for (field in availableFields) {
+            if (field.kind != FormFieldKind.PICKLIST && field.kind != FormFieldKind.IDENTITY) continue
+            val refLower = field.referenceName.lowercase()
+            val observed = LinkedHashSet<String>()
+            for (item in projSnap.projectItems) {
+                val value = if (refLower == WorkItemFilterPolicy.FIELD_PRIORITY.lowercase()) {
+                    item.priority?.toString() ?: item.customFieldsByLowerKey[refLower]
+                } else {
+                    item.customFieldsByLowerKey[refLower]
+                }
+                val clean = value?.trim()
+                if (!clean.isNullOrEmpty()) {
+                    observed.add(clean)
+                }
+            }
+            val options = WorkItemFormFieldPolicy.buildSelectableOptions(
+                field = field,
+                observedValues = observed,
+                knownPeople = if (field.kind == FormFieldKind.IDENTITY) allKnownAssignees else emptyList()
+            )
+            if (options.isNotEmpty()) {
+                result[refLower] = options
+            }
+        }
+        result
+    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val hasMoreItems: StateFlow<Boolean> = combine(
         projectAndTypeScopedSnapshotFlow,
         processDelegate.projectProcessMap,
@@ -425,16 +652,16 @@ class WorkItemFilterDelegate(
         combine(projectScopedSnapshotFlow, debouncedSearchQuery, processDelegate.projectProcessMap) { projSnap, query, processMap ->
             Triple(projSnap, query, processMap)
         }.distinctUntilChanged(),
-        combine(_typeFilter, _stateFilter, _assigneeFilter) { type, state, assignee ->
-            Triple(type, state, assignee)
+        combine(_typeFilter, _stateFilter) { type, state ->
+            type to state
         }.distinctUntilChanged(),
-        combine(_areaFilter, _iterationFilter) { area, iteration ->
-            area to iteration
+        combine(_areaFilter, _iterationFilter, _fieldFilters) { area, iteration, activeFieldFilters ->
+            Triple(area, iteration, activeFieldFilters)
         }.distinctUntilChanged(),
         combine(proposedDisplayLimit, stateDisplayLimits) { propLimit, stateLimits ->
             propLimit to stateLimits
         }.distinctUntilChanged()
-    ) { (projSnap, query, processMap), (type, state, assignee), (area, iteration), (propLimit, stateLimits) ->
+    ) { (projSnap, query, processMap), (type, state), (area, iteration, activeFieldFilters), (propLimit, stateLimits) ->
         val project = projSnap.effectiveProject
         val projectLower = projSnap.effectiveProjectLower
         val cleanQuery = query.trim()
@@ -451,7 +678,8 @@ class WorkItemFilterDelegate(
                     item.normIterationPathLower.contains(queryLower) ||
                     item.normTypeLower.contains(queryLower) ||
                     item.normStateLower.contains(queryLower) ||
-                    item.tagsLower.any { it.contains(queryLower) }
+                    item.tagsLower.any { it.contains(queryLower) } ||
+                    item.customFieldsLower.values.any { it.contains(queryLower) }
             }
 
             val projectScopedMatches = if (projectLower.isEmpty()) {
@@ -502,10 +730,6 @@ class WorkItemFilterDelegate(
         } else {
             state.trim().lowercase()
         }
-        val assigneeLower = assignee?.trim()?.lowercase().orEmpty()
-        val isAssigneeAll = assigneeLower.isEmpty() || assigneeLower == "all"
-        val isAssigneeUnassigned = assigneeLower == "unassigned"
-
         val normAreaLower = if (area.isNullOrBlank() || area.equals("All", ignoreCase = true)) {
             ""
         } else {
@@ -526,9 +750,18 @@ class WorkItemFilterDelegate(
             isStateEnabledForType &&
                 (typeLower.isEmpty() || item.normTypeLower == typeLower) &&
                 (stateLower.isEmpty() || item.normStateLower == stateLower) &&
-                (isAssigneeAll || (if (isAssigneeUnassigned) item.isUnassigned else item.normAssigneeLower == assigneeLower)) &&
                 (normAreaLower.isEmpty() || matchesClassificationHierarchyFast(item.normAreaPathLower, normAreaLower, normAreaPrefixLower)) &&
-                (normIterationLower.isEmpty() || matchesClassificationHierarchyFast(item.normIterationPathLower, normIterationLower, normIterationPrefixLower))
+                (normIterationLower.isEmpty() || matchesClassificationHierarchyFast(item.normIterationPathLower, normIterationLower, normIterationPrefixLower)) &&
+                WorkItemFilterPolicy.matchesTypedFilters(
+                    activeFilters = activeFieldFilters,
+                    assignedToNameLower = item.normAssigneeLower,
+                    isUnassigned = item.isUnassigned,
+                    tagsLower = item.tagsLower,
+                    priority = item.priority,
+                    createdDate = item.createdDate,
+                    changedDate = item.changedDate,
+                    customFieldsLower = item.customFieldsLower
+                )
         }
 
         val boardOrderComparator = compareBy<WorkItem>(
@@ -587,56 +820,6 @@ class WorkItemFilterDelegate(
         .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val totalWorkItemsCount: StateFlow<Int> = combine(
-        projectScopedSnapshotFlow,
-        processDelegate.projectProcessMap,
-        filteredWorkItems,
-        debouncedSearchQuery,
-        combine(_typeFilter, _stateFilter, _assigneeFilter, _areaFilter, _iterationFilter) { t, s, a, ar, it ->
-            listOf(t, s, a, ar, it)
-        }.distinctUntilChanged()
-    ) { projSnap, processMap, filtered, query, filters ->
-        val state = filters[1]
-        val assignee = filters[2]
-        val area = filters[3]
-        val iteration = filters[4]
-        val hasNarrowFilter = query.isNotBlank() ||
-            (!state.isNullOrBlank() && !state.equals("All", ignoreCase = true)) ||
-            !assignee.isNullOrBlank() ||
-            !area.isNullOrBlank() ||
-            !iteration.isNullOrBlank()
-
-        if (hasNarrowFilter) {
-            filtered.size
-        } else {
-            val project = projSnap.effectiveProject
-            val matchedProjMap = if (!project.isNullOrBlank()) {
-                findProcessHierarchy(projSnap.activeOrg, project, processMap)
-            } else {
-                null
-            }
-            val enabledStatesByTypeLower: Map<String, Set<String>> = matchedProjMap?.entries
-                ?.associate { (k, v) ->
-                    k.trim().lowercase() to v.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
-                }
-                .orEmpty()
-            val activeProjectItems = projSnap.projectItems.filter { item ->
-                val enabledForType = enabledStatesByTypeLower[item.normTypeLower]
-                enabledForType.isNullOrEmpty() || item.normStateLower in enabledForType
-            }
-            val type = filters[0]
-            val typeLower = type?.trim()?.lowercase().orEmpty()
-            if (typeLower.isEmpty()) {
-                activeProjectItems.size
-            } else {
-                activeProjectItems.count { it.normTypeLower == typeLower }
-            }
-        }
-    }
-        .distinctUntilChanged()
-        .flowOn(Dispatchers.Default)
-        .stateIn(scope, SharingStarted.WhileSubscribed(5000), 0)
-
     fun observeProjectAndTypeSelection() {
         scope.launch {
             availableProjects.collectLatest { projects ->
@@ -684,6 +867,97 @@ class WorkItemFilterDelegate(
                 }
             }
         }
+
+        scope.launch {
+            sessionManager.connectionStatus
+                .map { status ->
+                    (status as? ConnectionStatus.Connected)?.organization
+                        ?: sessionManager.defaultOrganization.value
+                        ?: ""
+                }
+                .distinctUntilChanged()
+                .collectLatest { org ->
+                    val cleanOrg = repository.extractOrganization(org)
+                    if (cleanOrg.isBlank()) return@collectLatest
+                    val orgKeyLower = cleanOrg.lowercase()
+                    if (loadedFilterPrefsOrgs.add(orgKeyLower)) {
+                        val saved = repository.loadFilterPreferences(cleanOrg)
+                        if (saved != null) {
+                            if (saved.activeFiltersByProject.isNotEmpty()) {
+                                restoreFilterPreferencesForOrg(cleanOrg, saved.activeFiltersByProject)
+                            }
+                            if (saved.activeFormFieldsByProject.isNotEmpty()) {
+                                restoreFormFieldPreferencesForOrg(cleanOrg, saved.activeFormFieldsByProject)
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    fun restoreFilterPreferencesForOrg(
+        organization: String,
+        activeFiltersByProject: Map<String, List<String>>
+    ) {
+        val cleanOrg = repository.extractOrganization(organization)
+        if (cleanOrg.isBlank()) return
+        loadedFilterPrefsOrgs.add(cleanOrg.lowercase())
+        if (activeFiltersByProject.isEmpty()) return
+        val updated = _customActiveFiltersByScopedProject.value.toMutableMap()
+        for ((projectKey, rawRefs) in activeFiltersByProject) {
+            val cleanProj = projectKey.trim()
+            if (cleanProj.isEmpty()) continue
+            val scopedKey = projectScopedKey(cleanOrg, cleanProj)
+            updated[scopedKey] = WorkItemFilterPolicy.normalizeSavedFilterRefs(rawRefs)
+        }
+        _customActiveFiltersByScopedProject.value = updated
+    }
+
+    fun restoreFormFieldPreferencesForOrg(
+        organization: String,
+        activeFormFieldsByProject: Map<String, List<String>>
+    ) {
+        val cleanOrg = repository.extractOrganization(organization)
+        if (cleanOrg.isBlank()) return
+        loadedFilterPrefsOrgs.add(cleanOrg.lowercase())
+        if (activeFormFieldsByProject.isEmpty()) return
+        val updated = _pinnedFormFieldsByScopedProject.value.toMutableMap()
+        for ((projectKey, rawRefs) in activeFormFieldsByProject) {
+            val cleanProj = projectKey.trim()
+            if (cleanProj.isEmpty()) continue
+            val scopedKey = projectScopedKey(cleanOrg, cleanProj)
+            updated[scopedKey] = WorkItemFormFieldPolicy.normalizeSavedFormFieldRefs(rawRefs)
+        }
+        _pinnedFormFieldsByScopedProject.value = updated
+    }
+
+    fun getFormFieldDefinitionsMap(project: String? = null): Map<String, FormFieldDefinition> {
+        val currentSnap = projectScopedSnapshotFlow.value
+        val fields = if (project.isNullOrBlank() || project.equals(currentSnap.effectiveProject, ignoreCase = true)) {
+            availableFormFields.value
+        } else {
+            val activeOrg = currentSnap.activeOrg.ifBlank { sessionManager.getActiveOrganization() }
+            val projectMetadata = findProjectFields(activeOrg, project, processDelegate.projectFieldsMap.value)
+                .orEmpty()
+                .map {
+                    RawFieldMetadata(
+                        referenceName = it.referenceName,
+                        displayName = it.displayName,
+                        fieldType = it.fieldType,
+                        isIdentity = it.isIdentity,
+                        isPicklist = it.isPicklist,
+                        picklistId = it.picklistId,
+                        isReadOnly = it.isReadOnly
+                    )
+                }
+            val scopedKey = projectScopedKey(activeOrg, project)
+            WorkItemFormFieldPolicy.buildAvailableFormFields(
+                projectFieldMetadata = projectMetadata,
+                observedCustomFieldRefs = emptyList(),
+                savedPinnedRefs = _pinnedFormFieldsByScopedProject.value[scopedKey].orEmpty()
+            )
+        }
+        return fields.associateBy { it.referenceName.lowercase() }
     }
 
     fun getAreasForProject(project: String?): List<String> {
@@ -736,6 +1010,7 @@ class WorkItemFilterDelegate(
             _selectedProject.value = trimmed
             _areaFilter.value = null
             _iterationFilter.value = null
+            _fieldFilters.value = emptyMap()
         }
     }
 
@@ -749,11 +1024,6 @@ class WorkItemFilterDelegate(
         _stateFilter.value = trimmed
     }
 
-    fun setAssigneeFilter(assignee: String?) {
-        val trimmed = assignee?.trim()?.takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
-        _assigneeFilter.value = trimmed
-    }
-
     fun setAreaFilter(areaPath: String?) {
         val trimmed = areaPath?.trim()?.takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }
         _areaFilter.value = trimmed
@@ -764,18 +1034,161 @@ class WorkItemFilterDelegate(
         _iterationFilter.value = trimmed
     }
 
+    fun setFieldFilter(referenceName: String, value: FieldFilterValue?) {
+        val cleanRef = WorkItemFilterPolicy.sanitizeReferenceName(referenceName) ?: return
+        val sanitized = WorkItemFilterPolicy.sanitizeFieldFilterValue(value)
+        val updated = _fieldFilters.value
+            .filterKeys { !it.equals(cleanRef, ignoreCase = true) }
+            .toMutableMap()
+        if (sanitized != null) {
+            updated[cleanRef] = sanitized
+        }
+        _fieldFilters.value = updated
+    }
+
+    fun toggleActiveFilterField(referenceName: String) {
+        val cleanRef = WorkItemFilterPolicy.sanitizeReferenceName(referenceName) ?: return
+        val projSnap = projectScopedSnapshotFlow.value
+        val activeOrg = projSnap.activeOrg.ifBlank { sessionManager.getActiveOrganization() }
+        val activeProject = projSnap.effectiveProject ?: _selectedProject.value
+        if (activeOrg.isBlank() || activeProject.isNullOrBlank()) return
+
+        val scopedKey = projectScopedKey(activeOrg, activeProject)
+        val currentRefs = _customActiveFiltersByScopedProject.value[scopedKey]
+            ?: activeFilterFields.value.map { it.referenceName }
+        val (nextRefs, wasAdded) = WorkItemFilterPolicy.toggleFilterRef(currentRefs, cleanRef)
+
+        val updatedMap = _customActiveFiltersByScopedProject.value + (scopedKey to nextRefs)
+        _customActiveFiltersByScopedProject.value = updatedMap
+
+        if (!wasAdded) {
+            clearFilterValueForField(cleanRef)
+        }
+        persistFilterPreferencesForOrg(activeOrg, updatedMap)
+    }
+
+    fun resetActiveFilterLayoutToDefault() {
+        val projSnap = projectScopedSnapshotFlow.value
+        val activeOrg = projSnap.activeOrg.ifBlank { sessionManager.getActiveOrganization() }
+        val activeProject = projSnap.effectiveProject ?: _selectedProject.value
+        if (activeOrg.isBlank() || activeProject.isNullOrBlank()) return
+
+        val scopedKey = projectScopedKey(activeOrg, activeProject)
+        val defaultRefs = WorkItemFilterPolicy.DEFAULT_ACTIVE_FILTER_REFS
+        val updatedMap = _customActiveFiltersByScopedProject.value + (scopedKey to defaultRefs)
+        _customActiveFiltersByScopedProject.value = updatedMap
+
+        val defaultLower = defaultRefs.map { it.lowercase() }.toSet()
+        _fieldFilters.value = _fieldFilters.value.filterKeys { it.lowercase() in defaultLower }
+        persistFilterPreferencesForOrg(activeOrg, updatedMap)
+    }
+
+    fun resetSecondaryFilterValues() {
+        _areaFilter.value = null
+        _iterationFilter.value = null
+        _fieldFilters.value = emptyMap()
+    }
+
+    private fun clearFilterValueForField(referenceName: String) {
+        when (referenceName.lowercase()) {
+            WorkItemFilterPolicy.FIELD_AREA_PATH.lowercase() -> _areaFilter.value = null
+            WorkItemFilterPolicy.FIELD_ITERATION_PATH.lowercase() -> _iterationFilter.value = null
+            else -> {
+                _fieldFilters.value = _fieldFilters.value
+                    .filterKeys { !it.equals(referenceName, ignoreCase = true) }
+            }
+        }
+    }
+
+    private fun persistFilterPreferencesForOrg(
+        organization: String,
+        scopedMap: Map<String, List<String>>
+    ) {
+        val normOrg = repository.extractOrganization(organization)
+        if (normOrg.isBlank()) return
+        val prefix = "${normOrg.lowercase()}|"
+        val byProject = LinkedHashMap<String, List<String>>()
+        for ((scopedKey, refs) in scopedMap) {
+            if (scopedKey.startsWith(prefix)) {
+                val projKey = scopedKey.removePrefix(prefix)
+                if (projKey.isNotEmpty()) {
+                    byProject[projKey] = refs
+                }
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            repository.saveFilterPreferences(normOrg, byProject)
+        }
+    }
+
+    fun togglePinnedFormField(referenceName: String, targetProject: String? = null) {
+        val cleanRef = WorkItemFilterPolicy.sanitizeReferenceName(referenceName) ?: return
+        val projSnap = projectScopedSnapshotFlow.value
+        val activeOrg = projSnap.activeOrg.ifBlank { sessionManager.getActiveOrganization() }
+        val activeProject = targetProject?.trim()?.takeIf { it.isNotEmpty() }
+            ?: projSnap.effectiveProject
+            ?: _selectedProject.value
+        if (activeOrg.isBlank() || activeProject.isNullOrBlank()) return
+
+        val scopedKey = projectScopedKey(activeOrg, activeProject)
+        val currentRefs = _pinnedFormFieldsByScopedProject.value[scopedKey].orEmpty()
+        val (nextRefs, _) = WorkItemFormFieldPolicy.toggleFormFieldRef(currentRefs, cleanRef)
+
+        val updatedMap = _pinnedFormFieldsByScopedProject.value + (scopedKey to nextRefs)
+        _pinnedFormFieldsByScopedProject.value = updatedMap
+        persistFormFieldPreferencesForOrg(activeOrg, updatedMap)
+    }
+
+    fun clearPinnedFormFields(targetProject: String? = null) {
+        val projSnap = projectScopedSnapshotFlow.value
+        val activeOrg = projSnap.activeOrg.ifBlank { sessionManager.getActiveOrganization() }
+        val activeProject = targetProject?.trim()?.takeIf { it.isNotEmpty() }
+            ?: projSnap.effectiveProject
+            ?: _selectedProject.value
+        if (activeOrg.isBlank() || activeProject.isNullOrBlank()) return
+
+        val scopedKey = projectScopedKey(activeOrg, activeProject)
+        val updatedMap = _pinnedFormFieldsByScopedProject.value + (scopedKey to emptyList())
+        _pinnedFormFieldsByScopedProject.value = updatedMap
+        persistFormFieldPreferencesForOrg(activeOrg, updatedMap)
+    }
+
+    private fun persistFormFieldPreferencesForOrg(
+        organization: String,
+        scopedMap: Map<String, List<String>>
+    ) {
+        val normOrg = repository.extractOrganization(organization)
+        if (normOrg.isBlank()) return
+        val prefix = "${normOrg.lowercase()}|"
+        val byProject = LinkedHashMap<String, List<String>>()
+        for ((scopedKey, refs) in scopedMap) {
+            if (scopedKey.startsWith(prefix)) {
+                val projKey = scopedKey.removePrefix(prefix)
+                if (projKey.isNotEmpty()) {
+                    byProject[projKey] = refs
+                }
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            repository.saveFormFieldPreferences(normOrg, byProject)
+        }
+    }
+
     fun resetFilters() {
         _searchQuery.value = ""
         _typeFilter.value = null
         _stateFilter.value = null
-        _assigneeFilter.value = null
         _areaFilter.value = null
         _iterationFilter.value = null
+        _fieldFilters.value = emptyMap()
     }
 
     fun clearAll() {
         resetFilters()
         _selectedProject.value = null
+        _customActiveFiltersByScopedProject.value = emptyMap()
+        _pinnedFormFieldsByScopedProject.value = emptyMap()
+        loadedFilterPrefsOrgs.clear()
         userManuallySelectedProject = false
         userManuallySelectedType = false
         proposedDisplayLimit.value = PROPOSED_INITIAL_BATCH_SIZE

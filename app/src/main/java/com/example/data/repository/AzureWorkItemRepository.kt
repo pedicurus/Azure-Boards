@@ -7,6 +7,7 @@ import com.example.data.local.WorkItemLocalStore
 import com.example.data.model.CachedOrganizationSnapshot
 import com.example.data.model.WiqlQueryRequest
 import com.example.data.model.WorkItem
+import com.example.domain.WorkItemSyncPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -34,9 +35,10 @@ class AzureWorkItemRepository(
 
     companion object {
         private const val INITIAL_FAST_HYDRATE_LIMIT = 60
+        /** Upper bound on changed items hydrated in one delta pass (chunked in parallel 200-ID batches). */
+        private const val MAX_DELTA_HYDRATE_LIMIT = 2000
         /** Work items per background request; 200 is the API's maximum ids per GET. */
         const val STREAM_BATCH_SIZE = 200
-        private val WIQL_DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     }
 
     fun getCachedOrganizationSnapshotSync(organization: String): CachedOrganizationSnapshot? {
@@ -155,8 +157,8 @@ class AzureWorkItemRepository(
 
             val watermarkDate = lastSyncedChangedDate
                 ?: cachedItems.mapNotNull { it.changedDate?.trim() }.filter { it.isNotEmpty() }.maxOrNull()
-            // Only a plain yyyy-MM-dd value may be placed inside the WIQL string literal.
-            val datePrefix = watermarkDate?.take(10)?.takeIf { WIQL_DATE_REGEX.matches(it) }
+            // Subtract one UTC day and strictly validate yyyy-MM-dd before placing inside the WIQL literal.
+            val datePrefix = WorkItemSyncPolicy.computeDeltaWatermarkDateUtc(watermarkDate)
 
             val changedIdsFromServer = if (!datePrefix.isNullOrBlank()) {
                 runCatching {
@@ -173,9 +175,9 @@ class AzureWorkItemRepository(
 
             val deltaCandidateIds = LinkedHashSet<Int>()
             allServerIds.take(35).forEach { deltaCandidateIds.add(it) }
-            changedIdsFromServer.take(60).forEach { deltaCandidateIds.add(it) }
+            changedIdsFromServer.forEach { deltaCandidateIds.add(it) }
 
-            val deltaIdsToHydrate = deltaCandidateIds.take(INITIAL_FAST_HYDRATE_LIMIT)
+            val deltaIdsToHydrate = deltaCandidateIds.take(MAX_DELTA_HYDRATE_LIMIT)
             val rawDeltaItems = if (deltaIdsToHydrate.isNotEmpty()) {
                 AzureWorkItemParser.hydrateRawItemsByIds(service, normalizedOrg, deltaIdsToHydrate)
             } else {
@@ -214,27 +216,51 @@ class AzureWorkItemRepository(
         }
     }
 
+    internal fun buildStateCategoryWiqlQuery(stateNames: List<String>): String? {
+        val escapedStates = stateNames
+            .asSequence()
+            .map { it.replace("\r", " ").replace("\n", " ").trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .map { "'${it.replace("'", "''")}'" }
+            .toList()
+        if (escapedStates.isEmpty()) return null
+        return "SELECT [System.Id] FROM WorkItems WHERE [System.State] IN (${escapedStates.joinToString(", ")}) ORDER BY [System.ChangedDate] DESC"
+    }
+
     private suspend fun queryPriorityCategoryIds(
         service: AzureDevOpsService,
         normalizedOrg: String
     ): Pair<List<Int>, List<Int>> = coroutineScope {
+        val inProgressQuery = buildStateCategoryWiqlQuery(
+            AzureProcessMetadataRepository.getKnownStateNamesForCategory(
+                AzureProcessMetadataRepository.CATEGORY_IN_PROGRESS
+            )
+        )
+        val proposedQuery = buildStateCategoryWiqlQuery(
+            AzureProcessMetadataRepository.getKnownStateNamesForCategory(
+                AzureProcessMetadataRepository.CATEGORY_PROPOSED
+            )
+        )
+        if (inProgressQuery == null && proposedQuery == null) {
+            return@coroutineScope emptyList<Int>() to emptyList()
+        }
+
         val inProgressDef = async {
+            if (inProgressQuery == null) return@async emptyList()
             runCatching {
                 service.queryWorkItems(
                     organization = normalizedOrg,
-                    request = WiqlQueryRequest(
-                        query = "SELECT [System.Id] FROM WorkItems WHERE [System.State] IN ('Active', 'In Progress', 'Doing', 'Committed', 'در راه', 'امروز', 'در حال انجام', 'فعال') ORDER BY [System.ChangedDate] DESC"
-                    )
+                    request = WiqlQueryRequest(query = inProgressQuery)
                 ).body()?.workItems.orEmpty().map { it.id }
             }.getOrDefault(emptyList())
         }
         val proposedDef = async {
+            if (proposedQuery == null) return@async emptyList()
             runCatching {
                 service.queryWorkItems(
                     organization = normalizedOrg,
-                    request = WiqlQueryRequest(
-                        query = "SELECT [System.Id] FROM WorkItems WHERE [System.State] IN ('New', 'To Do', 'Proposed', 'Approved', 'Design', 'Open', 'اهداف', 'کارها', 'پیشنهادی', 'جدید') ORDER BY [System.ChangedDate] DESC"
-                    )
+                    request = WiqlQueryRequest(query = proposedQuery)
                 ).body()?.workItems.orEmpty().map { it.id }
             }.getOrDefault(emptyList())
         }
@@ -419,6 +445,36 @@ class AzureWorkItemRepository(
             unloadedProposedIdsByOrg[orgKey]?.removeAll(hydratedSet)
             unloadedOtherIdsByOrg[orgKey]?.removeAll(hydratedSet)
 
+            Result.success(parsed)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchWorkItemsByIds(
+        organization: String,
+        pat: String,
+        workItemIds: List<Int>
+    ): Result<List<WorkItem>> = withContext(Dispatchers.IO) {
+        val normalizedOrg = AzureAccountRepository.extractOrganization(organization)
+        val cleanIds = workItemIds.filter { it > 0 }.distinct()
+        if (normalizedOrg.isBlank() || pat.isBlank() || cleanIds.isEmpty()) {
+            return@withContext Result.success(emptyList())
+        }
+        try {
+            val service = AzureDevOpsClient.createService(pat)
+            val orgKey = normalizedOrg.lowercase()
+            val hydratedSet = hydratedIdsByOrg.getOrPut(orgKey) {
+                Collections.synchronizedSet(mutableSetOf())
+            }
+            val rawItems = AzureWorkItemParser.hydrateRawItemsByIds(service, normalizedOrg, cleanIds)
+            if (rawItems.isEmpty()) {
+                return@withContext Result.success(emptyList())
+            }
+            val parsed = AzureWorkItemParser.parseAndLinkRawWorkItems(rawItems)
+            parsed.forEach { hydratedSet.add(it.id) }
+            unloadedProposedIdsByOrg[orgKey]?.removeAll(hydratedSet)
+            unloadedOtherIdsByOrg[orgKey]?.removeAll(hydratedSet)
             Result.success(parsed)
         } catch (e: Exception) {
             Result.failure(e)

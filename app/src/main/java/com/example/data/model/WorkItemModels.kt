@@ -42,7 +42,9 @@ data class WorkItem(
     val parentId: Int? = null,
     val childIds: List<Int> = emptyList(),
     val tags: List<String> = emptyList(),
-    val commentCount: Int? = null
+    val commentCount: Int? = null,
+    val rev: Int? = null,
+    val customFields: Map<String, String> = emptyMap()
 ) {
     @Transient
     val idString: String = id.toString()
@@ -95,13 +97,30 @@ data class WorkItem(
         }
     }
 
-    @Transient
-    val isCompletedOrTerminalState: Boolean =
-        normStateLower == "done" ||
-            normStateLower == "closed" ||
-            normStateLower == "resolved" ||
-            normStateLower == "تکمیل" ||
-            normStateLower == "completed"
+    /** Lowercased reference-name -> original trimmed value for fast O(1) filter option lookups. */
+    val customFieldsByLowerKey: Map<String, String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (customFields.isEmpty()) {
+            emptyMap()
+        } else {
+            val map = HashMap<String, String>(customFields.size)
+            for ((k, v) in customFields) {
+                val cleanVal = v.trim()
+                if (cleanVal.isNotEmpty()) {
+                    map[k.trim().lowercase()] = cleanVal
+                }
+            }
+            map
+        }
+    }
+
+    /** Lowercased reference-name -> lowercased value for O(1) background filter matching. */
+    val customFieldsLower: Map<String, String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (customFieldsByLowerKey.isEmpty()) {
+            emptyMap()
+        } else {
+            customFieldsByLowerKey.mapValues { it.value.lowercase() }
+        }
+    }
 }
 
 
@@ -118,6 +137,26 @@ data class CachedOrganizationSnapshot(
     val savedAtEpochMs: Long = 0L
 )
 
+@JsonClass(generateAdapter = true)
+data class CachedProjectField(
+    val referenceName: String,
+    val displayName: String,
+    val fieldType: String? = null,
+    val isIdentity: Boolean = false,
+    val isPicklist: Boolean = false,
+    val picklistId: String? = null,
+    val isReadOnly: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class CachedFilterPreferences(
+    val organization: String,
+    /** Lowercase project name -> ordered list of active filter reference names. */
+    val activeFiltersByProject: Map<String, List<String>> = emptyMap(),
+    /** Lowercase project name -> ordered list of pinned form field reference names (shared by Create & Detail). */
+    val activeFormFieldsByProject: Map<String, List<String>> = emptyMap()
+)
+
 /**
  * On-device persisted snapshot of project process hierarchies, category maps, and state categories.
  */
@@ -129,6 +168,7 @@ data class CachedOrganizationMetadata(
     val backlogLevelsByProject: Map<String, List<List<String>>> = emptyMap(),
     val areasByProject: Map<String, List<String>> = emptyMap(),
     val iterationsByProject: Map<String, List<String>> = emptyMap(),
+    val fieldsByProject: Map<String, List<CachedProjectField>> = emptyMap(),
     val stateCategoryMap: Map<String, String> = emptyMap(),
     val typeColors: Map<String, String> = emptyMap(),
     val typeIcons: Map<String, String> = emptyMap(),
@@ -138,7 +178,7 @@ data class CachedOrganizationMetadata(
     @param:Json(name = "schemaVersion") val schemaVersion: Int = 1
 ) {
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 5
     }
 }
 
@@ -196,6 +236,7 @@ data class RawWorkItemRelation(
 @JsonClass(generateAdapter = true)
 data class RawWorkItem(
     @param:Json(name = "id") val id: Int,
+    @param:Json(name = "rev") val rev: Int? = null,
     @param:Json(name = "url") val url: String? = null,
     @param:Json(name = "fields") val fields: Map<String, Any?> = emptyMap(),
     @param:Json(name = "relations") val relations: List<RawWorkItemRelation>? = emptyList()
@@ -241,6 +282,24 @@ data class ProjectWorkItemTypeDefinition(
     @param:Json(name = "isDisabled") val isDisabled: Boolean? = false,
     @param:Json(name = "states") val states: List<WorkItemStateDefinition>? = emptyList(),
     @param:Json(name = "transitions") val transitions: Map<String, List<WorkItemStateTransition>>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkItemFieldsResponse(
+    @param:Json(name = "count") val count: Int? = 0,
+    @param:Json(name = "value") val value: List<RawWorkItemField>? = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class RawWorkItemField(
+    @param:Json(name = "name") val name: String? = null,
+    @param:Json(name = "referenceName") val referenceName: String? = null,
+    @param:Json(name = "type") val type: String? = null,
+    @param:Json(name = "usage") val usage: String? = null,
+    @param:Json(name = "readOnly") val readOnly: Boolean? = false,
+    @param:Json(name = "isIdentity") val isIdentity: Boolean? = false,
+    @param:Json(name = "isPicklist") val isPicklist: Boolean? = false,
+    @param:Json(name = "picklistId") val picklistId: String? = null
 )
 
 @JsonClass(generateAdapter = true)

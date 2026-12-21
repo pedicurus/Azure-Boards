@@ -17,9 +17,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,9 +27,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Check
@@ -40,26 +37,22 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.PersonOutline
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +70,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -88,7 +82,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.model.OrganizationAccount
+import com.example.domain.WorkItemFilterModels.FieldFilterValue
+import com.example.domain.WorkItemFilterModels.FilterFieldDefinition
+import com.example.domain.WorkItemFilterModels.FilterFieldKind
+import com.example.domain.WorkItemFilterModels.FilterFieldValueOptions
+import com.example.domain.WorkItemFilterPolicy
+import com.example.ui.components.CustomizeFiltersBottomSheet
 import com.example.ui.components.HierarchyTreePickerDialog
+import com.example.ui.components.HomeTypedFilterChip
 import com.example.ui.components.extractHierarchyLeafName
 import com.example.ui.components.isAlmostPersian
 import com.example.ui.theme.getAzureStateColor
@@ -109,8 +110,6 @@ internal val BottomBarIconMuted = Color(0xFF93989D)
 internal fun HomeFiltersAndCapsulesSection(
     selectedProject: String?,
     availableProjects: List<String>,
-    selectedAssignee: String?,
-    availableAssignees: List<String>,
     selectedArea: String?,
     availableAreas: List<String>,
     selectedIteration: String?,
@@ -119,21 +118,47 @@ internal fun HomeFiltersAndCapsulesSection(
     availableTypes: List<String>,
     selectedState: String?,
     availableStates: List<String>,
+    activeFilterFields: List<FilterFieldDefinition> = WorkItemFilterPolicy.DEFAULT_BUILT_IN_DEFINITIONS,
+    availableFilterFields: List<FilterFieldDefinition> = WorkItemFilterPolicy.CORE_BUILT_IN_DEFINITIONS,
+    selectedFieldFilters: Map<String, FieldFilterValue> = emptyMap(),
+    filterOptionsByField: Map<String, FilterFieldValueOptions> = emptyMap(),
     onProjectSelect: (String?) -> Unit,
-    onAssigneeSelect: (String?) -> Unit,
     onAreaSelect: (String?) -> Unit,
     onIterationSelect: (String?) -> Unit,
+    onFieldFilterChange: (String, FieldFilterValue?) -> Unit = { _, _ -> },
+    onToggleActiveFilterField: (String) -> Unit = {},
+    onResetFilterLayoutToDefault: () -> Unit = {},
+    onResetSecondaryFilters: () -> Unit = {
+        onAreaSelect(null)
+        onIterationSelect(null)
+    },
     onTypeSelect: (String?) -> Unit,
     onStateSelect: (String?) -> Unit
 ) {
-    var isFiltersSectionVisible by remember { mutableStateOf(true) }
-    val isAssigneeFilterActive = !selectedAssignee.isNullOrBlank() && !selectedAssignee.equals("All", ignoreCase = true)
+    var isFiltersSectionVisible by rememberSaveable { mutableStateOf(false) }
+    var showCustomizeSheet by remember { mutableStateOf(false) }
+
     val isAreaFilterActive = !selectedArea.isNullOrBlank() && !selectedArea.equals("All", ignoreCase = true)
     val isIterationFilterActive = !selectedIteration.isNullOrBlank() && !selectedIteration.equals("All", ignoreCase = true)
+    val activeTypedFilterCount = selectedFieldFilters.values.count { it.isActive }
     val activeSecondaryFilterCount =
-        (if (isAssigneeFilterActive) 1 else 0) +
-            (if (isAreaFilterActive) 1 else 0) +
-            (if (isIterationFilterActive) 1 else 0)
+        (if (isAreaFilterActive) 1 else 0) +
+            (if (isIterationFilterActive) 1 else 0) +
+            activeTypedFilterCount
+
+    val fieldsWithActiveValues = remember(
+        isAreaFilterActive,
+        isIterationFilterActive,
+        selectedFieldFilters
+    ) {
+        buildSet {
+            if (isAreaFilterActive) add(WorkItemFilterPolicy.FIELD_AREA_PATH)
+            if (isIterationFilterActive) add(WorkItemFilterPolicy.FIELD_ITERATION_PATH)
+            selectedFieldFilters.forEach { (ref, value) ->
+                if (value.isActive) add(ref)
+            }
+        }
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -151,6 +176,13 @@ internal fun HomeFiltersAndCapsulesSection(
 
         Spacer(modifier = Modifier.width(12.dp))
 
+        val filterToggleLabel = when {
+            isFiltersSectionVisible && activeSecondaryFilterCount > 0 -> "Hide Filters ($activeSecondaryFilterCount)"
+            isFiltersSectionVisible -> "Hide Filters"
+            activeSecondaryFilterCount > 0 -> "Show Filters ($activeSecondaryFilterCount)"
+            else -> "Show Filters"
+        }
+
         Surface(
             onClick = { isFiltersSectionVisible = !isFiltersSectionVisible },
             shape = RoundedCornerShape(10.dp),
@@ -160,6 +192,7 @@ internal fun HomeFiltersAndCapsulesSection(
                 if (activeSecondaryFilterCount > 0) AccentPurple.copy(alpha = 0.5f) else CardBorderColor
             ),
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .height(34.dp)
                 .testTag("toggle_filters_visibility_button")
         ) {
@@ -175,7 +208,7 @@ internal fun HomeFiltersAndCapsulesSection(
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
-                    text = if (isFiltersSectionVisible) "Hide Filters" else "Show Filters",
+                    text = filterToggleLabel,
                     color = if (activeSecondaryFilterCount > 0) AccentPurple else TextDark,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -214,43 +247,98 @@ internal fun HomeFiltersAndCapsulesSection(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
             ) {
-                HomeAssigneeDropdown(
-                    selectedAssignee = selectedAssignee,
-                    availableAssignees = availableAssignees,
-                    onAssigneeSelected = onAssigneeSelect
-                )
+                Surface(
+                    onClick = { showCustomizeSheet = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = AccentPurple.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, AccentPurple.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(34.dp)
+                        .testTag("customize_filters_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = stringResource(R.string.filters_customize_title),
+                            tint = AccentPurple,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (activeFilterFields.isEmpty()) {
+                                stringResource(R.string.filters_add_button)
+                            } else {
+                                stringResource(R.string.filters_customize_button)
+                            },
+                            color = AccentPurple,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
 
-                HomeHierarchyFilterButton(
-                    labelPrefix = "Area",
-                    selectedPath = selectedArea,
-                    availablePaths = availableAreas,
-                    defaultProjectRoot = selectedProject,
-                    isIteration = false,
-                    onPathSelected = onAreaSelect,
-                    testTagPrefix = "home_area"
-                )
-
-                HomeHierarchyFilterButton(
-                    labelPrefix = "Iteration",
-                    selectedPath = selectedIteration,
-                    availablePaths = availableIterations,
-                    defaultProjectRoot = selectedProject,
-                    isIteration = true,
-                    onPathSelected = onIterationSelect,
-                    testTagPrefix = "home_iteration"
-                )
+                activeFilterFields.forEach { field ->
+                    when (field.kind) {
+                        FilterFieldKind.AREA_PATH -> {
+                            HomeHierarchyFilterButton(
+                                labelPrefix = field.displayName,
+                                selectedPath = selectedArea,
+                                availablePaths = availableAreas,
+                                defaultProjectRoot = selectedProject,
+                                isIteration = false,
+                                onPathSelected = onAreaSelect,
+                                testTagPrefix = "home_area"
+                            )
+                        }
+                        FilterFieldKind.ITERATION_PATH -> {
+                            HomeHierarchyFilterButton(
+                                labelPrefix = field.displayName,
+                                selectedPath = selectedIteration,
+                                availablePaths = availableIterations,
+                                defaultProjectRoot = selectedProject,
+                                isIteration = true,
+                                onPathSelected = onIterationSelect,
+                                testTagPrefix = "home_iteration"
+                            )
+                        }
+                        FilterFieldKind.IDENTITY,
+                        FilterFieldKind.PICKLIST,
+                        FilterFieldKind.TAGS,
+                        FilterFieldKind.BOOLEAN,
+                        FilterFieldKind.NUMBER,
+                        FilterFieldKind.DATE_TIME -> {
+                            val activeForField = selectedFieldFilters.entries
+                                .firstOrNull { it.key.equals(field.referenceName, ignoreCase = true) }
+                                ?.value
+                            val optionsForField = filterOptionsByField.entries
+                                .firstOrNull { it.key.equals(field.referenceName, ignoreCase = true) }
+                                ?.value
+                                ?: FilterFieldValueOptions()
+                            HomeTypedFilterChip(
+                                field = field,
+                                activeValue = activeForField,
+                                options = optionsForField,
+                                onApplyValue = { nextValue ->
+                                    onFieldFilterChange(field.referenceName, nextValue)
+                                }
+                            )
+                        }
+                    }
+                }
 
                 if (activeSecondaryFilterCount > 0) {
                     Surface(
-                        onClick = {
-                            onAssigneeSelect(null)
-                            onAreaSelect(null)
-                            onIterationSelect(null)
-                        },
+                        onClick = onResetSecondaryFilters,
                         shape = RoundedCornerShape(10.dp),
                         color = Color(0xFFFFF1F2),
                         border = BorderStroke(1.dp, Color(0xFFFECDD3)),
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .height(34.dp)
                             .testTag("reset_combined_filters_button")
                     ) {
@@ -276,6 +364,18 @@ internal fun HomeFiltersAndCapsulesSection(
                 }
             }
         }
+    }
+
+    if (showCustomizeSheet) {
+        CustomizeFiltersBottomSheet(
+            projectName = selectedProject,
+            availableFields = availableFilterFields,
+            activeFieldRefs = activeFilterFields.map { it.referenceName }.toSet(),
+            fieldsWithActiveValues = fieldsWithActiveValues,
+            onToggleField = onToggleActiveFilterField,
+            onResetToDefaults = onResetFilterLayoutToDefault,
+            onDismiss = { showCustomizeSheet = false }
+        )
     }
 
     Spacer(modifier = Modifier.height(10.dp))
@@ -806,304 +906,6 @@ internal fun HomeProjectDropdown(
 }
 
 @Composable
-internal fun HomeAssigneeDropdown(
-    selectedAssignee: String?,
-    availableAssignees: List<String>,
-    onAssigneeSelected: (String?) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var expanded by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-
-    val realAssignees = remember(availableAssignees) {
-        availableAssignees
-            .map { it.trim() }
-            .filter { it.isNotBlank() && !it.equals("All", ignoreCase = true) && !it.equals("Unassigned", ignoreCase = true) }
-            .distinct()
-    }
-
-    val currentLabel = selectedAssignee?.takeIf { it.isNotBlank() } ?: "All"
-
-    Box(modifier = modifier) {
-        Surface(
-            onClick = {
-                searchQuery = ""
-                expanded = true
-            },
-            shape = RoundedCornerShape(10.dp),
-            color = Color.White,
-            border = BorderStroke(1.dp, CardBorderColor),
-            modifier = Modifier
-                .height(34.dp)
-                .widthIn(min = 96.dp, max = 180.dp)
-                .testTag("home_assignee_dropdown_button")
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PersonOutline,
-                    contentDescription = null,
-                    tint = TextMuted,
-                    modifier = Modifier.size(15.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = currentLabel,
-                    color = TextDark,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Icon(
-                    imageVector = Icons.Default.ArrowDropDown,
-                    contentDescription = "Select assignee",
-                    tint = Color(0xFF292D32),
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-
-        if (expanded) {
-            val trimmedQuery = searchQuery.trim()
-            val isQueryRtl = isAlmostPersian(trimmedQuery)
-            val matchingAssignees = remember(realAssignees, trimmedQuery) {
-                if (trimmedQuery.isEmpty()) {
-                    realAssignees
-                } else {
-                    realAssignees.filter { it.contains(trimmedQuery, ignoreCase = true) }
-                }
-            }
-            val staticOptions = remember(selectedAssignee) {
-                val activeCustom = selectedAssignee?.trim()?.takeIf {
-                    it.isNotBlank() && !it.equals("All", ignoreCase = true) && !it.equals("Unassigned", ignoreCase = true)
-                }
-                listOfNotNull("All", "Unassigned", activeCustom).distinct()
-            }
-
-            AlertDialog(
-                onDismissRequest = { expanded = false },
-                title = {
-                    Text(
-                        text = "Filter by Assignee",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextDark
-                    )
-                },
-                text = {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        CompositionLocalProvider(
-                            LocalLayoutDirection provides if (isQueryRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-                        ) {
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                placeholder = {
-                                    Text(
-                                        text = "Search people by name...",
-                                        color = TextMuted,
-                                        fontSize = 13.sp,
-                                        textAlign = if (isQueryRtl) TextAlign.Right else TextAlign.Left,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Search,
-                                        contentDescription = null,
-                                        tint = AccentPurple,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                },
-                                trailingIcon = if (searchQuery.isNotEmpty()) {
-                                    {
-                                        IconButton(onClick = { searchQuery = "" }) {
-                                            Icon(
-                                                imageVector = Icons.Default.Clear,
-                                                contentDescription = "Clear search",
-                                                tint = TextMuted,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
-                                } else null,
-                                textStyle = TextStyle(
-                                    color = TextDark,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    textAlign = if (isQueryRtl) TextAlign.Right else TextAlign.Left,
-                                    textDirection = if (isQueryRtl) TextDirection.Rtl else TextDirection.Ltr
-                                ),
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = TextDark,
-                                    unfocusedTextColor = TextDark,
-                                    cursorColor = AccentPurple,
-                                    focusedBorderColor = AccentPurple,
-                                    unfocusedBorderColor = CardBorderColor,
-                                    focusedContainerColor = Color.White,
-                                    unfocusedContainerColor = Color.White
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("home_assignee_search_input")
-                            )
-                        }
-
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            staticOptions.forEach { option ->
-                                val isSelected = if (option == "All") {
-                                    selectedAssignee.isNullOrBlank() || selectedAssignee.equals("All", ignoreCase = true)
-                                } else {
-                                    selectedAssignee?.equals(option, ignoreCase = true) == true
-                                }
-                                Surface(
-                                    onClick = {
-                                        expanded = false
-                                        onAssigneeSelected(if (option == "All") null else option)
-                                    },
-                                    color = if (isSelected) AccentPurple.copy(alpha = 0.1f) else Color(0xFFF8FAFC),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isSelected) AccentPurple else CardBorderColor
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("home_assignee_option_${option}")
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 9.dp)
-                                    ) {
-                                        Text(
-                                            text = option,
-                                            color = if (isSelected) AccentPurple else TextDark,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                            fontSize = 13.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                tint = AccentPurple,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalDivider(color = CardBorderColor, thickness = 1.dp)
-
-                        if (matchingAssignees.isEmpty() && trimmedQuery.isNotEmpty()) {
-                            Text(
-                                text = "No matching assignees found.",
-                                color = TextMuted,
-                                fontSize = 12.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                                    .testTag("home_assignee_no_matches")
-                            )
-                        } else if (matchingAssignees.isNotEmpty()) {
-                            Text(
-                                text = if (trimmedQuery.isEmpty()) "Team members (${matchingAssignees.size})" else "Matching assignees (${matchingAssignees.size})",
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            // Lazy: only the visible team members are built, however large the org.
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 220.dp)
-                                    .testTag("home_assignee_suggestions_list")
-                            ) {
-                                items(matchingAssignees) { option ->
-                                    val isSelected = selectedAssignee?.equals(option, ignoreCase = true) == true
-                                    Surface(
-                                        onClick = {
-                                            expanded = false
-                                            onAssigneeSelected(option)
-                                        },
-                                        color = if (isSelected) AccentPurple.copy(alpha = 0.1f) else Color.White,
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (isSelected) AccentPurple else CardBorderColor
-                                        ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("home_assignee_suggestion_${option}")
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 9.dp)
-                                        ) {
-                                            Text(
-                                                text = option,
-                                                color = if (isSelected) AccentPurple else TextDark,
-                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                fontSize = 13.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            if (isSelected) {
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Icon(
-                                                    imageVector = Icons.Default.Check,
-                                                    contentDescription = null,
-                                                    tint = AccentPurple,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(onClick = { expanded = false }) {
-                        Text("Close", color = TextMuted)
-                    }
-                },
-                containerColor = Color.White,
-                shape = RoundedCornerShape(16.dp)
-            )
-        }
-    }
-}
-
-@Composable
 internal fun HomeHierarchyFilterButton(
     labelPrefix: String,
     selectedPath: String?,
@@ -1134,6 +936,7 @@ internal fun HomeHierarchyFilterButton(
                 if (isFilterActive) AccentPurple.copy(alpha = 0.55f) else CardBorderColor
             ),
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .height(34.dp)
                 .widthIn(min = 104.dp, max = 210.dp)
                 .testTag("${testTagPrefix}_filter_button")
